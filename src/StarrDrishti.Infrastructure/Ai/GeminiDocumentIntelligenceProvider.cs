@@ -44,8 +44,8 @@ public sealed class GeminiDocumentIntelligenceProvider : IDocumentIntelligencePr
            - `hospital_name`
            - `printed_bill_total` (numeric or null)
            - `primary_diagnosis`
-           - `pages[]` with `page_number` (1-based within that document), `page_type`, `detected_language` (e.g. "en", "hi", "hi-en"), `is_handwritten` (boolean), `confidence` (0..1), `raw_script_text` (preserve original Hindi/Devanagari or handwritten text verbatim when present), and `english_text` (accurate English translation/transcription).
-           - `line_items[]` belonging to that document.
+           - `pages[]` with `page_number` (1-based within that document), `page_type`, `detected_language` (e.g. "en", "hi", "hi-en"), `is_handwritten` (boolean), `confidence` (0..1), `raw_script_text` (preserve original Hindi/Devanagari or handwritten text verbatim ONLY when non-English or handwritten, else null), and `english_text` (concise English summary/transcription of key clinical or billing facts only; do NOT copy full verbatim text of printed English pages).
+           - Do NOT populate `line_items[]` inside `documents[]`; put all line items ONLY in the flat root `line_items[]`.
         2. Also provide canonical claim-level fields at the root object (`patient_name`, `patient_age`, `admission_date`, `discharge_date`, `hospital_name`, `bill_number`, `printed_bill_total`, `primary_diagnosis`, `room_category`, `length_of_stay_days`, `has_discharge_summary`, `has_handwritten_pages`, `has_hindi_pages`).
         3. Populate the flat root `line_items[]` containing EVERY billed line item across all documents (do NOT double-count summary/total lines). Each item must include:
            - `document_filename`
@@ -179,6 +179,7 @@ public sealed class GeminiDocumentIntelligenceProvider : IDocumentIntelligencePr
             {
                 responseMimeType = "application/json",
                 temperature = 0.0,
+                mediaResolution = "MEDIA_RESOLUTION_MEDIUM",
                 thinkingConfig = new
                 {
                     thinkingLevel = "MINIMAL"
