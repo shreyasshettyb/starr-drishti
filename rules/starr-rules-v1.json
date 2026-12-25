@@ -1,0 +1,128 @@
+{
+  "version": "v1",
+  "effectiveFrom": "2024-01-01",
+  "rounding": {
+    "decimals": 0,
+    "mode": "AwayFromZero"
+  },
+  "decisionPolicy": {
+    "precedence": ["query", "reject", "approve_or_partial"],
+    "approvePayableRatioThreshold": 0.98
+  },
+  "calculationOrder": [
+    "remove_non_payables",
+    "proportionate_deduction",
+    "cataract_cap",
+    "co_pay"
+  ],
+  "proportionateCategories": [
+    "room_rent",
+    "nursing",
+    "doctor",
+    "surgeon",
+    "anaesthetist",
+    "ot"
+  ],
+  "waitingPeriods": {
+    "initialIllnessDays": 30,
+    "accidentsExemptFromInitial": true,
+    "specificConditionsMonths": 24,
+    "specificConditionKeywords": [
+      "cataract",
+      "hernia",
+      "hydrocele",
+      "piles",
+      "hemorrhoids",
+      "fistula",
+      "fissure",
+      "sinusitis",
+      "gallbladder",
+      "cholecystectomy",
+      "kidney stone",
+      "renal calculi",
+      "hysterectomy",
+      "joint replacement",
+      "knee replacement",
+      "benign prostatic"
+    ]
+  },
+  "claimTypes": {
+    "inpatient": {
+      "applyRoomCap": true,
+      "applyWaitingPeriod": true,
+      "subLimitCap": null
+    }
+  },
+  "coPayRules": [
+    {
+      "ruleCode": "SENIOR_BASE_COPAY",
+      "clause": "6.1",
+      "match": {
+        "plan": "Senior",
+        "claimType": "*",
+        "network": null,
+        "minAge": 0,
+        "maxAge": null
+      },
+      "percent": 20,
+      "stacking": "additive"
+    },
+    {
+      "ruleCode": "SMART_AGE61_COPAY",
+      "clause": "6.1",
+      "match": {
+        "plan": "Smart",
+        "claimType": "*",
+        "network": null,
+        "minAge": 61,
+        "maxAge": null
+      },
+      "percent": 10,
+      "stacking": "additive"
+    }
+  ],
+  "plans": {
+    "Family": {
+      "policyDocument": "family-floater.pdf",
+      "roomPerDayCap": { "type": "fixed", "value": 6000 },
+      "icuPerDayCap": { "type": "fixed", "value": 12000 },
+      "cataractCap": 35000,
+      "clauses": {
+        "roomCap": "4.1",
+        "proportionate": "4.2",
+        "cataract": "4.3",
+        "nonPayables": "5.1",
+        "coPay": "6.1",
+        "fraudQuery": "7.4"
+      }
+    },
+    "Senior": {
+      "policyDocument": "senior-care.pdf",
+      "roomPerDayCap": { "type": "fixed", "value": 5000 },
+      "icuPerDayCap": { "type": "fixed", "value": 10000 },
+      "cataractCap": 30000,
+      "clauses": {
+        "roomCap": "4.1",
+        "proportionate": "4.2",
+        "cataract": "4.3",
+        "nonPayables": "5.1",
+        "coPay": "6.1",
+        "fraudQuery": "7.4"
+      }
+    },
+    "Smart": {
+      "policyDocument": "smart-health.pdf",
+      "roomPerDayCap": { "type": "percent_of_sum_insured", "value": 0.01 },
+      "icuPerDayCap": { "type": "percent_of_sum_insured", "value": 0.02 },
+      "cataractCap": 40000,
+      "clauses": {
+        "roomCap": "4.1",
+        "proportionate": "4.2",
+        "cataract": "4.3",
+        "nonPayables": "5.1",
+        "coPay": "6.1",
+        "fraudQuery": "7.4"
+      }
+    }
+  }
+}

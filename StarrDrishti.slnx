@@ -1,0 +1,11 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/StarrDrishti.Api/StarrDrishti.Api.csproj" />
+    <Project Path="src/StarrDrishti.Application/StarrDrishti.Application.csproj" />
+    <Project Path="src/StarrDrishti.Domain/StarrDrishti.Domain.csproj" />
+    <Project Path="src/StarrDrishti.Infrastructure/StarrDrishti.Infrastructure.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/StarrDrishti.Domain.Tests/StarrDrishti.Domain.Tests.csproj" />
+  </Folder>
+</Solution>

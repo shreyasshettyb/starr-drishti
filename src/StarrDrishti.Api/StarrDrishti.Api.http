@@ -1,0 +1,11 @@
+@StarrDrishti.Api_HostAddress = http://localhost:5102
+
+GET {{StarrDrishti.Api_HostAddress}}/openapi/v1.json
+Accept: application/json
+
+###
+
+GET {{StarrDrishti.Api_HostAddress}}/weatherforecast/
+Accept: application/json
+
+###
