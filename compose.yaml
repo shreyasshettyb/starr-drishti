@@ -1,0 +1,97 @@
+services:
+  postgres:
+    image: docker.io/library/postgres:16-alpine
+    container_name: starr-drishti-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-starr_drishti}
+      POSTGRES_USER: ${POSTGRES_USER:-starr_admin}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      APP_DB_USER: ${APP_DB_USER:-starr_app}
+      APP_DB_PASSWORD: ${APP_DB_PASSWORD:?Set APP_DB_PASSWORD in .env}
+    volumes:
+      - starr_pgdata:/var/lib/postgresql/data
+      - ./db/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    networks:
+      - backend
+
+  migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: starr-drishti-migrate
+    command: ["--migrate-only"]
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      ConnectionStrings__Postgres: "Host=postgres;Port=5432;Database=${POSTGRES_DB:-starr_drishti};Username=${POSTGRES_USER:-starr_admin};Password=${POSTGRES_PASSWORD};Maximum Pool Size=5"
+      ACTIVE_RULE_VERSION: ${ACTIVE_RULE_VERSION:-v1}
+      ENABLE_DEMO_SEED: ${ENABLE_DEMO_SEED:-true}
+      DEMO_OFFICER_EMAIL: ${DEMO_OFFICER_EMAIL:-officer@starrhealth.in}
+      DEMO_OFFICER_PASSWORD: ${DEMO_OFFICER_PASSWORD:?Set DEMO_OFFICER_PASSWORD in .env}
+      DEMO_SUPERVISOR_EMAIL: ${DEMO_SUPERVISOR_EMAIL:-supervisor@starrhealth.in}
+      DEMO_SUPERVISOR_PASSWORD: ${DEMO_SUPERVISOR_PASSWORD:?Set DEMO_SUPERVISOR_PASSWORD in .env}
+    networks:
+      - backend
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: starr-drishti-app
+    restart: unless-stopped
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    ports:
+      - "127.0.0.1:${APP_PORT:-8080}:8080"
+    environment:
+      ASPNETCORE_HTTP_PORTS: "8080"
+      ASPNETCORE_ENVIRONMENT: "Production"
+      ConnectionStrings__Postgres: "Host=postgres;Port=5432;Database=${POSTGRES_DB:-starr_drishti};Username=${APP_DB_USER:-starr_app};Password=${APP_DB_PASSWORD};Maximum Pool Size=15"
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:?Set PUBLIC_BASE_URL in .env}
+      ENABLE_EVAL_HOOK: ${ENABLE_EVAL_HOOK:-false}
+      ACTIVE_RULE_VERSION: ${ACTIVE_RULE_VERSION:-v1}
+      MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-25}
+      STORAGE_PROVIDER: Local
+      LOCAL_STORAGE_PATH: /data/files
+      PII_VAULT_ENABLED: ${PII_VAULT_ENABLED:-true}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:?Set GEMINI_API_KEY in .env}
+      GEMINI_PRIMARY_MODEL: ${GEMINI_PRIMARY_MODEL:-gemini-3.5-flash-lite}
+      GEMINI_PRIMARY_THINKING_LEVEL: ${GEMINI_PRIMARY_THINKING_LEVEL:-MINIMAL}
+      GEMINI_FALLBACK_MODEL: ${GEMINI_FALLBACK_MODEL:-gemini-3.1-flash-lite}
+      GEMINI_FALLBACK_THINKING_LEVEL: ${GEMINI_FALLBACK_THINKING_LEVEL:-MINIMAL}
+      GEMINI_RPM_LIMIT: ${GEMINI_RPM_LIMIT:-10}
+      JWT_SIGNING_KEY: ${JWT_SIGNING_KEY:?Set JWT_SIGNING_KEY in .env}
+      JWT_ISSUER: ${JWT_ISSUER:-starr-drishti}
+      JWT_AUDIENCE: ${JWT_AUDIENCE:-starr-workbench}
+      SOAP_ENDPOINT: ${SOAP_ENDPOINT:-https://d1zpa9eaxy19y4.cloudfront.net/core}
+      SOAP_USERNAME: ${SOAP_USERNAME:-sandbox}
+      SOAP_PASSWORD: ${SOAP_PASSWORD:-starr-sandbox}
+    volumes:
+      - starr_files:/data/files
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8080/api/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    networks:
+      - backend
+      - outbound
+
+networks:
+  backend:
+    internal: true
+  outbound:
+
+volumes:
+  starr_pgdata:
+  starr_files:
