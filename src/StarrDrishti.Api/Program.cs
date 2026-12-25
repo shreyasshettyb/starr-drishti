@@ -1,41 +1,142 @@
+using Npgsql;
+using StarrDrishti.Application.Contracts;
+using StarrDrishti.Application.Interfaces;
+using StarrDrishti.Domain.Adjudication;
+using StarrDrishti.Domain.Fraud;
+using StarrDrishti.Infrastructure.Adjudication;
+using StarrDrishti.Infrastructure.Evals;
+using StarrDrishti.Infrastructure.Persistence;
+using StarrDrishti.Infrastructure.Soap;
+using StarrDrishti.Infrastructure.Workers;
+
 var builder = WebApplication.CreateBuilder(args);
 
-// Add services to the container.
-// Learn more about configuring OpenAPI at https://aka.ms/aspnet/openapi
-builder.Services.AddOpenApi();
+var connectionString = builder.Configuration.GetConnectionString("Postgres")
+    ?? throw new InvalidOperationException("ConnectionStrings:Postgres is required.");
+
+builder.Services.AddSingleton(_ => NpgsqlDataSource.Create(connectionString));
+builder.Services.AddTransient<DatabaseMigrator>();
+builder.Services.AddScoped<ClaimIntakeRepository>();
+
+builder.Services.AddHttpClient(StarrSoapClient.HttpClientName, client =>
+{
+    client.Timeout = TimeSpan.FromSeconds(75);
+})
+.AddHttpMessageHandler(() => new SoapResilienceHandler());
+
+builder.Services.AddSingleton<ISoapCoreClient, StarrSoapClient>();
+builder.Services.AddSingleton<DeterministicAdjudicationEngine>();
+builder.Services.AddSingleton<FraudDetectionService>();
+builder.Services.AddScoped<IFraudDetectionService, PostgresFraudDetectionService>();
+builder.Services.AddScoped<IAdjudicationEngine, PostgresAdjudicationEngine>();
+builder.Services.AddScoped<EvalRunnerService>();
+builder.Services.AddHostedService<SoapOutboxWorker>();
 
 var app = builder.Build();
 
-// Configure the HTTP request pipeline.
-if (app.Environment.IsDevelopment())
+// One-shot migration & seed mode for the Docker Compose `migrate` service
+if (args.Contains("--migrate-only", StringComparer.OrdinalIgnoreCase))
 {
-    app.MapOpenApi();
+    using var scope = app.Services.CreateScope();
+    var migrator = scope.ServiceProvider.GetRequiredService<DatabaseMigrator>();
+    await migrator.RunAsync();
+    return;
 }
 
-app.UseHttpsRedirection();
+var activeRuleVersion = app.Configuration["ACTIVE_RULE_VERSION"] ?? "v1";
+var evalHookEnabled = string.Equals(
+    app.Configuration["ENABLE_EVAL_HOOK"], "true", StringComparison.OrdinalIgnoreCase);
 
-var summaries = new[]
+// Health check (used by Docker Compose --wait and OCI uptime monitor)
+app.MapGet("/api/health", async (NpgsqlDataSource ds, CancellationToken ct) =>
 {
-    "Freezing", "Bracing", "Chilly", "Cool", "Mild", "Warm", "Balmy", "Hot", "Sweltering", "Scorching"
-};
+    await using var conn = await ds.OpenConnectionAsync(ct);
+    await using var cmd = new NpgsqlCommand("SELECT 1;", conn);
+    await cmd.ExecuteScalarAsync(ct);
 
-app.MapGet("/weatherforecast", () =>
+    return Results.Ok(new
+    {
+        status = "healthy",
+        service = "StarrDrishti",
+        rule_version = activeRuleVersion,
+        eval_hook_enabled = evalHookEnabled,
+        timestamp = DateTimeOffset.UtcNow
+    });
+});
+
+// Zone 1: Evaluation Intake Hook
+app.MapPost("/api/eval/claims", async (
+    EvalClaimIntakeRequest req,
+    ClaimIntakeRepository repo,
+    CancellationToken ct) =>
 {
-    var forecast =  Enumerable.Range(1, 5).Select(index =>
-        new WeatherForecast
-        (
-            DateOnly.FromDateTime(DateTime.Now.AddDays(index)),
-            Random.Shared.Next(-20, 55),
-            summaries[Random.Shared.Next(summaries.Length)]
-        ))
-        .ToArray();
-    return forecast;
-})
-.WithName("GetWeatherForecast");
+    if (!evalHookEnabled)
+        return Results.StatusCode(StatusCodes.Status403Forbidden);
+
+    if (string.IsNullOrWhiteSpace(req.ClaimId) ||
+        string.IsNullOrWhiteSpace(req.PolicyNumber) ||
+        req.Files is null || req.Files.Count == 0)
+    {
+        return Results.BadRequest(new { error = "claim_id, policy_number, and at least one file URL are required." });
+    }
+
+    if (req.Files.Any(f => !Uri.TryCreate(f, UriKind.Absolute, out var uri) ||
+                           (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps)))
+    {
+        return Results.BadRequest(new { error = "Every entry in files must be a valid http or https URL." });
+    }
+
+    var result = await repo.EnqueueEvalClaimAsync(req, activeRuleVersion, ct);
+    return Results.Accepted($"/api/eval/claims/{Uri.EscapeDataString(result.ClaimId)}", result);
+});
+
+// Zone 1: Evaluation Status Polling
+app.MapGet("/api/eval/claims/{claimId}", async (
+    string claimId,
+    ClaimIntakeRepository repo,
+    CancellationToken ct) =>
+{
+    if (!evalHookEnabled)
+        return Results.StatusCode(StatusCodes.Status403Forbidden);
+
+    var status = await repo.GetEvalClaimStatusAsync(claimId, ct);
+    return status is null ? Results.NotFound(new { error = $"Claim '{claimId}' not found." }) : Results.Ok(status);
+});
+
+// Dev-only: SOAP GetPolicy smoke test
+app.MapGet("/api/debug/soap/{policyNumber}", async (
+    string policyNumber,
+    ISoapCoreClient soapClient,
+    CancellationToken ct) =>
+{
+    if (!evalHookEnabled)
+        return Results.StatusCode(StatusCodes.Status403Forbidden);
+
+    if (string.IsNullOrWhiteSpace(policyNumber))
+        return Results.BadRequest(new { error = "policyNumber is required." });
+
+    var snapshot = await soapClient.GetPolicyAsync(policyNumber, ct);
+    return Results.Ok(snapshot);
+});
+
+// Evaluation runner endpoints (gold_set_20)
+app.MapPost("/api/evals/run", async (
+    EvalRunnerService evalRunner,
+    string? ruleVersion,
+    string? notes,
+    CancellationToken ct) =>
+{
+    var summary = await evalRunner.RunAsync(ruleVersion, notes, ct);
+    return Results.Ok(summary);
+});
+
+app.MapGet("/api/evals/runs", async (
+    EvalRunnerService evalRunner,
+    int? limit,
+    CancellationToken ct) =>
+{
+    var runs = await evalRunner.ListRunsAsync(limit ?? 20, ct);
+    return Results.Ok(runs);
+});
 
 app.Run();
-
-record WeatherForecast(DateOnly Date, int TemperatureC, string? Summary)
-{
-    public int TemperatureF => 32 + (int)(TemperatureC / 0.5556);
-}
