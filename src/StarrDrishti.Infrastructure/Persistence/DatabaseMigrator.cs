@@ -19,10 +19,10 @@ public sealed class DatabaseMigrator(
 
         await EnsureSchemaMigrationsTableAsync(conn, ct);
 
-        string dbDir = ResolveDirectory(configuration["DB_MIGRATIONS_DIR"], "db");
+        string dbDir = ResolveDirectory("db");
         await ApplyMigrationsAsync(conn, dbDir, ct);
 
-        string rulesDir = ResolveDirectory(configuration["RULES_DIR"], "rules");
+        string rulesDir = ResolveDirectory("rules");
         await UpsertRulesetsAsync(conn, rulesDir, ct);
 
         bool demoSeed = string.Equals(configuration["ENABLE_DEMO_SEED"], "true", StringComparison.OrdinalIgnoreCase);
@@ -184,16 +184,23 @@ public sealed class DatabaseMigrator(
         await cmd.ExecuteNonQueryAsync(ct);
     }
 
-    private static string ResolveDirectory(string? configuredPath, string folderName)
+    private static string ResolveDirectory(string folderName)
     {
-        if (!string.IsNullOrWhiteSpace(configuredPath))
-            return configuredPath;
+        foreach (var startDir in new[] { AppContext.BaseDirectory, Directory.GetCurrentDirectory() })
+        {
+            var dir = new DirectoryInfo(startDir);
+            while (dir is not null)
+            {
+                var candidate = Path.Combine(dir.FullName, folderName);
+                if (Directory.Exists(candidate))
+                    return candidate;
 
-        string direct = Path.Combine(Directory.GetCurrentDirectory(), folderName);
-        if (Directory.Exists(direct))
-            return direct;
+                dir = dir.Parent;
+            }
+        }
 
-        return Path.Combine(AppContext.BaseDirectory, folderName);
+        throw new DirectoryNotFoundException(
+            $"Required directory '{folderName}' not found from '{AppContext.BaseDirectory}' or '{Directory.GetCurrentDirectory()}'.");
     }
 
     private static string ComputeSha256Hex(string input)

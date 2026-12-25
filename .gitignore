@@ -7,3 +7,6 @@ frontend/dist/
 evals/raw/
 *.zip.
 .idea
+appsettings.Development.json
+.local_files/
+evals/reports/

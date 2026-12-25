@@ -307,15 +307,21 @@ public sealed class EvalRunnerService
         if (!string.IsNullOrWhiteSpace(configured) && Directory.Exists(configured))
             return configured;
 
-        var candidates = new[]
+        foreach (var startDir in new[] { AppContext.BaseDirectory, Directory.GetCurrentDirectory() })
         {
-            Path.Combine(Directory.GetCurrentDirectory(), "evals", "expected"),
-            Path.Combine(AppContext.BaseDirectory, "evals", "expected"),
-            Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "evals", "expected"))
-        };
+            var dir = new DirectoryInfo(startDir);
+            while (dir is not null)
+            {
+                var candidate = Path.Combine(dir.FullName, "evals", "expected");
+                if (Directory.Exists(candidate))
+                    return candidate;
 
-        return candidates.FirstOrDefault(Directory.Exists)
-            ?? throw new DirectoryNotFoundException("Could not locate evals/expected directory.");
+                dir = dir.Parent;
+            }
+        }
+
+        throw new DirectoryNotFoundException(
+            $"Could not locate evals/expected directory from '{AppContext.BaseDirectory}' or '{Directory.GetCurrentDirectory()}'.");
     }
 
     private sealed record ActualClaimRow(
