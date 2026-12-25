@@ -143,7 +143,7 @@ public sealed class EvalRunnerService
         var exactMatchPct = count > 0 ? Math.Round((decimal)exactMatches * 100m / count, 2) : 0m;
         var fieldF1 = totalFieldsCount > 0 ? Math.Round((decimal)totalFieldsMatched / totalFieldsCount, 4) : 0m;
 
-        var modelName = _config["GEMINI_MODEL"] ?? "gemini-2.5-flash";
+        var modelName = _config["GEMINI_PRIMARY_MODEL"] ?? _config["GEMINI_MODEL"] ?? "gemini-3.5-flash-lite";
         var promptVersion = _config["PROMPT_VERSION"] ?? "v1";
         var schemaVersion = "v1";
         var perClaimJson = JsonSerializer.Serialize(comparisons);

@@ -1,4 +1,4 @@
-﻿using System.Text.Json;
+using System.Text.Json;
 using System.Text.Json.Serialization;
 
 namespace StarrDrishti.Application.Contracts;
@@ -19,7 +19,23 @@ public sealed record EvalClaimAcceptedResponse(
     [property: JsonPropertyName("submission_version")] int SubmissionVersion,
     [property: JsonPropertyName("rule_version")] string RuleVersion,
     [property: JsonPropertyName("files_count")] int FilesCount,
+    [property: JsonPropertyName("status_url")] string StatusUrl,
     [property: JsonPropertyName("already_queued")] bool AlreadyQueued = false
+);
+
+public sealed record EvalClaimFields(
+    [property: JsonPropertyName("patient_name")] string? PatientName,
+    [property: JsonPropertyName("admission_date")] string? AdmissionDate,
+    [property: JsonPropertyName("discharge_date")] string? DischargeDate,
+    [property: JsonPropertyName("diagnosis")] string? Diagnosis,
+    [property: JsonPropertyName("total_billed")] decimal? TotalBilled
+);
+
+public sealed record EvalClaimResult(
+    [property: JsonPropertyName("decision")] string? Decision,
+    [property: JsonPropertyName("payable_amount")] decimal? PayableAmount,
+    [property: JsonPropertyName("fields")] EvalClaimFields Fields,
+    [property: JsonPropertyName("fraud_flags")] string[] FraudFlags
 );
 
 public sealed record EvalClaimStatusResponse(
@@ -32,6 +48,7 @@ public sealed record EvalClaimStatusResponse(
     [property: JsonPropertyName("stage")] string Stage,
     [property: JsonPropertyName("submission_version")] int SubmissionVersion,
     [property: JsonPropertyName("rule_version")] string RuleVersion,
+    [property: JsonPropertyName("result")] EvalClaimResult? Result,
     [property: JsonPropertyName("decision")] string? Decision,
     [property: JsonPropertyName("billed_amount")] decimal? BilledAmount,
     [property: JsonPropertyName("deducted_amount")] decimal? DeductedAmount,

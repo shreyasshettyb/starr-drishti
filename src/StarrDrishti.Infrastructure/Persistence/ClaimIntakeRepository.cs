@@ -1,4 +1,4 @@
-﻿using System.Text.Json;
+using System.Text.Json;
 using Npgsql;
 using StarrDrishti.Application.Contracts;
 
@@ -11,10 +11,59 @@ public sealed class ClaimIntakeRepository(NpgsqlDataSource dataSource)
         string ruleVersion,
         CancellationToken ct = default)
     {
+        string externalClaimId = req.ClaimId.Trim();
+        string policyNumber = req.PolicyNumber.Trim();
         string claimType = string.IsNullOrWhiteSpace(req.ClaimType) ? "inpatient" : req.ClaimType.Trim().ToLowerInvariant();
+        string statusUrl = $"/api/eval/claims/{Uri.EscapeDataString(externalClaimId)}";
 
         await using var conn = await dataSource.OpenConnectionAsync(ct);
         await using var tx = await conn.BeginTransactionAsync(ct);
+
+        // Idempotency check: if claim already exists and is queued/processing/ready with same policy, return it as-is.
+        const string existingSql = """
+            SELECT id, policy_number, network_hospital, claim_type, submission_version, status, stage, rule_version
+            FROM claims
+            WHERE external_claim_id = @externalClaimId
+            FOR UPDATE;
+            """;
+
+        await using (var existingCmd = new NpgsqlCommand(existingSql, conn, tx))
+        {
+            existingCmd.Parameters.AddWithValue("externalClaimId", externalClaimId);
+            await using var existingReader = await existingCmd.ExecuteReaderAsync(ct);
+            if (await existingReader.ReadAsync(ct))
+            {
+                Guid existingId = existingReader.GetGuid(0);
+                string existingPolicy = existingReader.GetString(1);
+                bool existingNetwork = existingReader.GetBoolean(2);
+                string existingClaimType = existingReader.GetString(3);
+                int existingVersion = existingReader.GetInt32(4);
+                string existingStatus = existingReader.GetString(5);
+                string existingStage = existingReader.GetString(6);
+                string existingRuleVersion = existingReader.GetString(7);
+
+                await existingReader.CloseAsync();
+
+                if (existingStatus is "queued" or "processing" or "ready"
+                    && string.Equals(existingPolicy, policyNumber, StringComparison.OrdinalIgnoreCase)
+                    && existingNetwork == req.Network
+                    && string.Equals(existingClaimType, claimType, StringComparison.OrdinalIgnoreCase))
+                {
+                    await tx.CommitAsync(ct);
+                    return new EvalClaimAcceptedResponse(
+                        ClaimId: externalClaimId,
+                        Id: existingId,
+                        Status: existingStatus,
+                        Stage: existingStage,
+                        SubmissionVersion: existingVersion,
+                        RuleVersion: existingRuleVersion,
+                        FilesCount: req.Files.Count,
+                        StatusUrl: statusUrl,
+                        AlreadyQueued: true
+                    );
+                }
+            }
+        }
 
         Guid claimId;
         int submissionVersion;
@@ -52,8 +101,8 @@ public sealed class ClaimIntakeRepository(NpgsqlDataSource dataSource)
 
         await using (var cmd = new NpgsqlCommand(upsertClaimSql, conn, tx))
         {
-            cmd.Parameters.AddWithValue("externalClaimId", req.ClaimId.Trim());
-            cmd.Parameters.AddWithValue("policyNumber", req.PolicyNumber.Trim());
+            cmd.Parameters.AddWithValue("externalClaimId", externalClaimId);
+            cmd.Parameters.AddWithValue("policyNumber", policyNumber);
             cmd.Parameters.AddWithValue("networkHospital", req.Network);
             cmd.Parameters.AddWithValue("claimType", claimType);
             cmd.Parameters.AddWithValue("ruleVersion", ruleVersion);
@@ -92,8 +141,8 @@ public sealed class ClaimIntakeRepository(NpgsqlDataSource dataSource)
 
         string auditPayload = JsonSerializer.Serialize(new
         {
-            external_claim_id = req.ClaimId.Trim(),
-            policy_number = req.PolicyNumber.Trim(),
+            external_claim_id = externalClaimId,
+            policy_number = policyNumber,
             network = req.Network,
             claim_type = claimType,
             submission_version = submissionVersion,
@@ -116,13 +165,15 @@ public sealed class ClaimIntakeRepository(NpgsqlDataSource dataSource)
         await tx.CommitAsync(ct);
 
         return new EvalClaimAcceptedResponse(
-            ClaimId: req.ClaimId.Trim(),
+            ClaimId: externalClaimId,
             Id: claimId,
             Status: status,
             Stage: stage,
             SubmissionVersion: submissionVersion,
             RuleVersion: ruleVersion,
-            FilesCount: req.Files.Count
+            FilesCount: req.Files.Count,
+            StatusUrl: statusUrl,
+            AlreadyQueued: false
         );
     }
 
@@ -148,9 +199,32 @@ public sealed class ClaimIntakeRepository(NpgsqlDataSource dataSource)
         if (!await reader.ReadAsync(ct))
             return null;
 
+        string status = reader.GetString(5);
+        string? decision = reader.IsDBNull(9) ? null : reader.GetString(9);
+        decimal? billedAmount = reader.IsDBNull(10) ? null : reader.GetDecimal(10);
+        decimal? deductedAmount = reader.IsDBNull(11) ? null : reader.GetDecimal(11);
+        decimal? payableAmount = reader.IsDBNull(12) ? null : reader.GetDecimal(12);
+        string[] fraudFlags = reader.GetFieldValue<string[]>(13);
         string extractedJson = reader.GetString(14);
         using var doc = JsonDocument.Parse(extractedJson);
         JsonElement extractedElement = doc.RootElement.Clone();
+
+        EvalClaimResult? result = null;
+        if (string.Equals(status, "ready", StringComparison.OrdinalIgnoreCase) || decision is not null)
+        {
+            result = new EvalClaimResult(
+                Decision: decision,
+                PayableAmount: payableAmount,
+                Fields: new EvalClaimFields(
+                    PatientName: TryGetString(extractedElement, "patient_name"),
+                    AdmissionDate: TryGetString(extractedElement, "admission_date"),
+                    DischargeDate: TryGetString(extractedElement, "discharge_date"),
+                    Diagnosis: TryGetString(extractedElement, "primary_diagnosis", "diagnosis"),
+                    TotalBilled: TryGetDecimal(extractedElement, "printed_bill_total", "total_billed") ?? billedAmount
+                ),
+                FraudFlags: fraudFlags
+            );
+        }
 
         return new EvalClaimStatusResponse(
             ClaimId: reader.GetString(1),
@@ -158,21 +232,53 @@ public sealed class ClaimIntakeRepository(NpgsqlDataSource dataSource)
             PolicyNumber: reader.GetString(2),
             Network: reader.GetBoolean(3),
             ClaimType: reader.GetString(4),
-            Status: reader.GetString(5),
+            Status: status,
             Stage: reader.GetString(6),
             SubmissionVersion: reader.GetInt32(7),
             RuleVersion: reader.GetString(8),
-            Decision: reader.IsDBNull(9) ? null : reader.GetString(9),
-            BilledAmount: reader.IsDBNull(10) ? null : reader.GetDecimal(10),
-            DeductedAmount: reader.IsDBNull(11) ? null : reader.GetDecimal(11),
-            PayableAmount: reader.IsDBNull(12) ? null : reader.GetDecimal(12),
-            FraudFlags: reader.GetFieldValue<string[]>(13),
+            Result: result,
+            Decision: decision,
+            BilledAmount: billedAmount,
+            DeductedAmount: deductedAmount,
+            PayableAmount: payableAmount,
+            FraudFlags: fraudFlags,
             ExtractedFields: extractedElement,
             ErrorMessage: reader.IsDBNull(15) ? null : reader.GetString(15),
             CreatedAt: reader.GetFieldValue<DateTimeOffset>(16),
             UpdatedAt: reader.GetFieldValue<DateTimeOffset>(17),
             CompletedAt: reader.IsDBNull(18) ? null : reader.GetFieldValue<DateTimeOffset>(18)
         );
+    }
+
+    private static string? TryGetString(JsonElement root, params string[] names)
+    {
+        if (root.ValueKind != JsonValueKind.Object)
+            return null;
+
+        foreach (var name in names)
+        {
+            if (root.TryGetProperty(name, out var prop) && prop.ValueKind == JsonValueKind.String)
+                return prop.GetString();
+        }
+        return null;
+    }
+
+    private static decimal? TryGetDecimal(JsonElement root, params string[] names)
+    {
+        if (root.ValueKind != JsonValueKind.Object)
+            return null;
+
+        foreach (var name in names)
+        {
+            if (root.TryGetProperty(name, out var prop))
+            {
+                if (prop.ValueKind == JsonValueKind.Number && prop.TryGetDecimal(out var num))
+                    return num;
+                if (prop.ValueKind == JsonValueKind.String && decimal.TryParse(prop.GetString(), out var parsed))
+                    return parsed;
+            }
+        }
+        return null;
     }
 
     private static string ExtractFilename(string fileUrl)

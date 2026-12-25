@@ -4,9 +4,11 @@ using StarrDrishti.Application.Interfaces;
 using StarrDrishti.Domain.Adjudication;
 using StarrDrishti.Domain.Fraud;
 using StarrDrishti.Infrastructure.Adjudication;
+using StarrDrishti.Infrastructure.Ai;
 using StarrDrishti.Infrastructure.Evals;
 using StarrDrishti.Infrastructure.Persistence;
 using StarrDrishti.Infrastructure.Soap;
+using StarrDrishti.Infrastructure.Storage;
 using StarrDrishti.Infrastructure.Workers;
 
 var builder = WebApplication.CreateBuilder(args);
@@ -17,6 +19,26 @@ var connectionString = builder.Configuration.GetConnectionString("Postgres")
 builder.Services.AddSingleton(_ => NpgsqlDataSource.Create(connectionString));
 builder.Services.AddTransient<DatabaseMigrator>();
 builder.Services.AddScoped<ClaimIntakeRepository>();
+
+builder.Services.AddSingleton(_ => new LocalDocumentStorageOptions
+{
+    LocalStoragePath = builder.Configuration["LOCAL_STORAGE_PATH"] ?? "./.local_files",
+    MaxUploadMb = int.TryParse(builder.Configuration["MAX_UPLOAD_MB"], out var mb) && mb > 0 ? mb : 25,
+    AllowLocalFileUrls = string.Equals(builder.Configuration["ALLOW_LOCAL_FILE_URLS"], "true", StringComparison.OrdinalIgnoreCase)
+});
+builder.Services.AddSingleton<LocalDocumentStorage>();
+
+builder.Services.AddSingleton(_ => new GeminiOptions
+{
+    ApiKey = builder.Configuration["GEMINI_API_KEY"] ?? string.Empty,
+    PrimaryModel = builder.Configuration["GEMINI_PRIMARY_MODEL"] ?? "gemini-3.5-flash-lite",
+    FallbackModel = builder.Configuration["GEMINI_FALLBACK_MODEL"] ?? "gemini-3.1-flash-lite",
+    RpmLimit = int.TryParse(builder.Configuration["GEMINI_RPM_LIMIT"], out var rpm) && rpm > 0 ? rpm : 15
+});
+builder.Services.AddHttpClient<IDocumentIntelligenceProvider, GeminiDocumentIntelligenceProvider>(client =>
+{
+    client.Timeout = TimeSpan.FromMinutes(3);
+});
 
 builder.Services.AddHttpClient(StarrSoapClient.HttpClientName, client =>
 {
@@ -30,6 +52,7 @@ builder.Services.AddSingleton<FraudDetectionService>();
 builder.Services.AddScoped<IFraudDetectionService, PostgresFraudDetectionService>();
 builder.Services.AddScoped<IAdjudicationEngine, PostgresAdjudicationEngine>();
 builder.Services.AddScoped<EvalRunnerService>();
+builder.Services.AddHostedService<ClaimIngestionWorker>();
 builder.Services.AddHostedService<SoapOutboxWorker>();
 
 var app = builder.Build();

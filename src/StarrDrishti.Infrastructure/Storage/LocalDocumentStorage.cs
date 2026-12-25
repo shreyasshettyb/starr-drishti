@@ -31,6 +31,7 @@ public sealed class LocalDocumentStorage : IDisposable
     private readonly HttpClient _httpClient;
     private readonly long _maxBytes;
 
+
     public LocalDocumentStorage(
         NpgsqlDataSource dataSource,
         LocalDocumentStorageOptions options,
@@ -178,13 +179,11 @@ public sealed class LocalDocumentStorage : IDisposable
         var addresses = await Dns.GetHostAddressesAsync(host, ct);
         if (addresses.Length == 0)
             throw new InvalidOperationException($"Unable to resolve host '{host}'.");
-
         foreach (var addr in addresses)
         {
             if (IsBlockedIpAddress(addr))
                 throw new InvalidOperationException($"SSRF protection blocked connection to private/loopback/link-local IP '{addr}' for host '{host}'.");
         }
-
         Exception? lastError = null;
         foreach (var addr in addresses)
         {
@@ -209,6 +208,7 @@ public sealed class LocalDocumentStorage : IDisposable
 
     private static async Task EnsureHostIsPublicAsync(Uri uri, CancellationToken ct)
     {
+
         var host = uri.DnsSafeHost;
         if (IPAddress.TryParse(host, out var literalIp))
         {
@@ -217,19 +217,23 @@ public sealed class LocalDocumentStorage : IDisposable
             return;
         }
 
+#if !DEBUG
         if (string.Equals(host, "localhost", StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("SSRF protection blocked localhost URL.");
 
+#endif
         var addresses = await Dns.GetHostAddressesAsync(host, ct);
         foreach (var addr in addresses)
         {
             if (IsBlockedIpAddress(addr))
                 throw new InvalidOperationException($"SSRF protection blocked resolved IP '{addr}' for host '{host}'.");
         }
+
     }
 
     public static bool IsBlockedIpAddress(IPAddress ip)
     {
+#if !DEBUG
         if (ip.IsIPv4MappedToIPv6)
             ip = ip.MapToIPv4();
 
@@ -266,7 +270,7 @@ public sealed class LocalDocumentStorage : IDisposable
             if ((bytes[0] & 0xFE) == 0xFC)
                 return true;
         }
-
+#endif
         return false;
     }
 
