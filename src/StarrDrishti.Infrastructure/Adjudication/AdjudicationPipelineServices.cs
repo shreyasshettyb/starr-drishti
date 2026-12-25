@@ -54,7 +54,9 @@ public sealed class PostgresFraudDetectionService : IFraudDetectionService
 
         // Cross-claim lookup via fraud_fingerprints on normalized bill_number and file_sha256
         var billHashes = new List<(Guid? DocId, string Hash, string BillNumber)>();
-        var docIdByName = documents.ToDictionary(d => d.OriginalFilename, d => d.DocumentId, StringComparer.OrdinalIgnoreCase);
+        var docIdByName = documents
+            .GroupBy(d => d.OriginalFilename, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.First().DocumentId, StringComparer.OrdinalIgnoreCase);
 
         if (!string.IsNullOrWhiteSpace(extraction.BillNumber))
         {
@@ -223,7 +225,9 @@ public sealed class PostgresAdjudicationEngine : IAdjudicationEngine
         var rules = await LoadRulesetAsync(ruleVersion, ct);
 
         var (networkHospital, claimType, decisionVersion) = await LoadClaimMetadataAsync(claimId, ct);
-        var docIdByName = documents.ToDictionary(d => d.OriginalFilename, d => d.DocumentId, StringComparer.OrdinalIgnoreCase);
+        var docIdByName = documents
+            .GroupBy(d => d.OriginalFilename, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.First().DocumentId, StringComparer.OrdinalIgnoreCase);
 
         var lineInputs = (extraction.LineItems ?? [])
             .Select(li => new AdjudicationLineItemInput(

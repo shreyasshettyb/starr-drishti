@@ -126,7 +126,7 @@ public sealed class ClaimIngestionWorker : BackgroundService
                 attempt_count = c.attempt_count + 1
             FROM next_claim
             WHERE c.id = next_claim.id
-            RETURNING c.id, c.lease_token, c.policy_number, c.rule_version, c.attempt_count
+            RETURNING c.id, c.lease_token, c.policy_number, c.rule_version, c.attempt_count, c.submission_version
             """);
         cmd.Parameters.AddWithValue(_workerId);
         cmd.Parameters.AddWithValue($"{(int)LeaseDuration.TotalSeconds} seconds");
@@ -140,7 +140,8 @@ public sealed class ClaimIngestionWorker : BackgroundService
             LeaseToken: reader.GetGuid(1),
             PolicyNumber: reader.GetString(2),
             RuleVersion: reader.GetString(3),
-            AttemptCount: reader.GetInt32(4));
+            AttemptCount: reader.GetInt32(4),
+            SubmissionVersion: reader.GetInt32(5));
     }
 
     private async Task ProcessClaimAsync(ClaimLease lease, CancellationToken ct)
@@ -148,64 +149,85 @@ public sealed class ClaimIngestionWorker : BackgroundService
         var timings = new Dictionary<string, long>();
         var sw = new Stopwatch();
 
+        _logger.LogInformation("Claim {ClaimId} starting ingestion pipeline (attempt={Attempt}, policy={PolicyNumber}, rule={RuleVersion}).",
+            lease.ClaimId, lease.AttemptCount, lease.PolicyNumber, lease.RuleVersion);
+
         // 1. downloading
+        _logger.LogInformation("Claim {ClaimId} stage [downloading] started.", lease.ClaimId);
         await SetStageAsync(lease, "downloading", ct);
         sw.Restart();
-        var documents = await DownloadClaimDocumentsAsync(lease.ClaimId, ct);
+        var documents = await DownloadClaimDocumentsAsync(lease.ClaimId, lease.SubmissionVersion, ct);
         timings["downloading"] = sw.ElapsedMilliseconds;
+        _logger.LogInformation("Claim {ClaimId} stage [downloading] finished in {ElapsedMs} ms ({DocCount} docs).",
+            lease.ClaimId, timings["downloading"], documents.Count);
 
         // 2. fetching_policy
+        _logger.LogInformation("Claim {ClaimId} stage [fetching_policy] started (policy={PolicyNumber}).",
+            lease.ClaimId, lease.PolicyNumber);
         await SetStageAsync(lease, "fetching_policy", ct);
         sw.Restart();
         var policySnapshot = await _soapClient.GetPolicyAsync(lease.PolicyNumber, ct);
         await PersistPolicySnapshotAsync(lease, policySnapshot, ct);
         timings["fetching_policy"] = sw.ElapsedMilliseconds;
+        _logger.LogInformation("Claim {ClaimId} stage [fetching_policy] finished in {ElapsedMs} ms.",
+            lease.ClaimId, timings["fetching_policy"]);
 
         // 3. extracting
+        _logger.LogInformation("Claim {ClaimId} stage [extracting] started.", lease.ClaimId);
         await SetStageAsync(lease, "extracting", ct);
         sw.Restart();
         var extraction = await _docIntelligence.ExtractClaimAsync(lease.ClaimId, documents, ct);
         await PersistExtractionAsync(lease, documents, extraction, ct);
         timings["extracting"] = sw.ElapsedMilliseconds;
+        _logger.LogInformation("Claim {ClaimId} stage [extracting] finished in {ElapsedMs} ms ({LineItemCount} line items).",
+            lease.ClaimId, timings["extracting"], extraction.LineItems?.Count ?? 0);
 
         // 4. fraud_check (runs before adjudication so query precedence applies)
+        _logger.LogInformation("Claim {ClaimId} stage [fraud_check] started.", lease.ClaimId);
         await SetStageAsync(lease, "fraud_check", ct);
         sw.Restart();
         FraudEvaluationResult? fraudResult = null;
-        var fraudService = _serviceProvider.GetService<IFraudDetectionService>();
+        await using var scope = _serviceProvider.CreateAsyncScope();
+        var fraudService = scope.ServiceProvider.GetService<IFraudDetectionService>();
         if (fraudService is not null)
         {
             fraudResult = await fraudService.EvaluateAndPersistAsync(lease.ClaimId, extraction, policySnapshot, documents, ct);
         }
         timings["fraud_check"] = sw.ElapsedMilliseconds;
+        _logger.LogInformation("Claim {ClaimId} stage [fraud_check] finished in {ElapsedMs} ms.",
+            lease.ClaimId, timings["fraud_check"]);
 
         // 5. adjudicating (pure deterministic C# engine + soap_sync_records outbox enqueue)
+        _logger.LogInformation("Claim {ClaimId} stage [adjudicating] started.", lease.ClaimId);
         await SetStageAsync(lease, "adjudicating", ct);
         sw.Restart();
-        var adjudicationEngine = _serviceProvider.GetService<IAdjudicationEngine>();
+        var adjudicationEngine = scope.ServiceProvider.GetService<IAdjudicationEngine>();
         if (adjudicationEngine is not null)
         {
             await adjudicationEngine.AdjudicateAndPersistAsync(
                 lease.ClaimId, lease.RuleVersion, extraction, policySnapshot, documents, fraudResult, ct);
         }
         timings["adjudicating"] = sw.ElapsedMilliseconds;
+        _logger.LogInformation("Claim {ClaimId} stage [adjudicating] finished in {ElapsedMs} ms.",
+            lease.ClaimId, timings["adjudicating"]);
 
         // 6. done
         await MarkDoneAsync(lease, timings, ct);
         _logger.LogInformation("Claim {ClaimId} completed ingestion pipeline in {TotalMs} ms.", lease.ClaimId, timings.Values.Sum());
     }
 
-    private async Task<List<ClaimDocumentInput>> DownloadClaimDocumentsAsync(Guid claimId, CancellationToken ct)
+    private async Task<List<ClaimDocumentInput>> DownloadClaimDocumentsAsync(Guid claimId, int submissionVersion, CancellationToken ct)
     {
         var pending = new List<PendingDocument>();
         await using (var cmd = _dataSource.CreateCommand("""
             SELECT id, original_filename, mime_type, source_url, storage_key, file_sha256, file_size_bytes
             FROM claim_documents
-            WHERE claim_id = $1
+            WHERE claim_id = $1 AND submission_version = $2
             ORDER BY created_at ASC
             """))
         {
             cmd.Parameters.AddWithValue(claimId);
+            cmd.Parameters.AddWithValue(submissionVersion);
             await using var reader = await cmd.ExecuteReaderAsync(ct);
             while (await reader.ReadAsync(ct))
             {
@@ -298,7 +320,9 @@ public sealed class ClaimIngestionWorker : BackgroundService
         ClaimExtractionResult extraction,
         CancellationToken ct)
     {
-        var docMap = documents.ToDictionary(d => d.OriginalFilename, d => d.DocumentId, StringComparer.OrdinalIgnoreCase);
+        var docMap = documents
+            .GroupBy(d => d.OriginalFilename, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.First().DocumentId, StringComparer.OrdinalIgnoreCase);
 
         await using var conn = await _dataSource.OpenConnectionAsync(ct);
         await using var tx = await conn.BeginTransactionAsync(ct);
@@ -462,7 +486,8 @@ public sealed class ClaimIngestionWorker : BackgroundService
         Guid LeaseToken,
         string PolicyNumber,
         string RuleVersion,
-        int AttemptCount);
+        int AttemptCount,
+        int SubmissionVersion);
 
     private sealed record PendingDocument(
         Guid Id,
