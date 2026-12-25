@@ -98,30 +98,31 @@ public sealed class SoapOutboxWorker : BackgroundService
                     c.override_reason;
                 """;
 
+            item = null;
             await using (var cmd = new NpgsqlCommand(claimSql, conn, tx))
             await using (var reader = await cmd.ExecuteReaderAsync(ct))
             {
-                if (!await reader.ReadAsync(ct))
+                if (await reader.ReadAsync(ct))
                 {
-                    await tx.CommitAsync(ct);
-                    return false;
+                    item = new OutboxItem(
+                        Id: reader.GetGuid(0),
+                        ClaimId: reader.GetGuid(1),
+                        DecisionVersion: reader.GetInt32(2),
+                        IdempotencyKey: reader.GetString(3),
+                        AttemptCount: reader.GetInt32(4),
+                        ExternalClaimId: reader.GetString(5),
+                        PolicyNumber: reader.GetString(6),
+                        Decision: reader.GetString(7),
+                        ApprovedAmount: reader.GetDecimal(8),
+                        DeductedAmount: reader.GetDecimal(9),
+                        Remarks: reader.IsDBNull(10) ? null : reader.GetString(10));
                 }
-
-                item = new OutboxItem(
-                    Id: reader.GetGuid(0),
-                    ClaimId: reader.GetGuid(1),
-                    DecisionVersion: reader.GetInt32(2),
-                    IdempotencyKey: reader.GetString(3),
-                    AttemptCount: reader.GetInt32(4),
-                    ExternalClaimId: reader.GetString(5),
-                    PolicyNumber: reader.GetString(6),
-                    Decision: reader.GetString(7),
-                    ApprovedAmount: reader.GetDecimal(8),
-                    DeductedAmount: reader.GetDecimal(9),
-                    Remarks: reader.IsDBNull(10) ? null : reader.GetString(10));
             }
 
             await tx.CommitAsync(ct);
+
+            if (item is null)
+                return false;
         }
 
         var result = await _soapClient.SubmitClaimDecisionAsync(

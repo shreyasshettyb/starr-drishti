@@ -102,7 +102,7 @@ public sealed class StarrSoapClient : ISoapCoreClient, IDisposable
     public const string DefaultEndpoint = "https://d1zpa9eaxy19y4.cloudfront.net/core";
 
     private static readonly XNamespace SoapEnv = "http://schemas.xmlsoap.org/soap/envelope/";
-    private static readonly XNamespace StarrNs = "http://starrhealth.in/core";
+    private static readonly XNamespace StarrNs = "http://starrhealth.example/core/v1";
     private static readonly TimeSpan SessionMaxAge = TimeSpan.FromMinutes(5);
     private const int SessionMaxCalls = 25;
 
@@ -138,15 +138,15 @@ public sealed class StarrSoapClient : ISoapCoreClient, IDisposable
         var (doc, _) = await ExecuteAuthenticatedAsync(
             "GetPolicy",
             token => new XElement(StarrNs + "GetPolicy",
-                new XElement("SessionToken", token),
-                new XElement("PolicyNumber", policyNumber)),
+                new XElement(StarrNs + "SessionToken", token),
+                new XElement(StarrNs + "PolicyNumber", policyNumber)),
             ct);
 
         var plan = FindValue(doc, "Plan", "PlanName", "ProductName");
         var age = ParseInt(FindValue(doc, "Age", "MemberAge", "PatientAge"));
         var sumInsured = ParseDecimal(FindValue(doc, "SumInsured", "SI", "CoverageAmount"));
-        var startDate = ParseDate(FindValue(doc, "PolicyStartDate", "StartDate", "InceptionDate"));
-        var patientName = FindValue(doc, "PatientName", "MemberName", "InsuredName", "Name");
+        var startDate = ParseDate(FindValue(doc, "FirstPolicyStartDate", "PolicyStartDate", "StartDate", "InceptionDate"));
+        var patientName = FindValue(doc, "MemberName", "PatientName", "InsuredName", "Name");
 
         return new PolicyMemberSnapshot(
             PolicyNumber: policyNumber,
@@ -170,17 +170,15 @@ public sealed class StarrSoapClient : ISoapCoreClient, IDisposable
             var (doc, latencyMs) = await ExecuteAuthenticatedAsync(
                 "SubmitClaimDecision",
                 token => new XElement(StarrNs + "SubmitClaimDecision",
-                    new XElement("SessionToken", token),
-                    new XElement("RequestId", request.RequestId),
-                    new XElement("ClaimId", request.ClaimId),
-                    new XElement("PolicyNumber", request.PolicyNumber),
-                    new XElement("Decision", request.Decision),
-                    new XElement("ApprovedAmount", request.ApprovedAmount.ToString("0.00", CultureInfo.InvariantCulture)),
-                    new XElement("DeductedAmount", request.DeductedAmount.ToString("0.00", CultureInfo.InvariantCulture)),
-                    new XElement("Remarks", request.Remarks ?? string.Empty)),
+                    new XElement(StarrNs + "SessionToken", token),
+                    new XElement(StarrNs + "RequestId", request.RequestId),
+                    new XElement(StarrNs + "ClaimId", request.ClaimId),
+                    new XElement(StarrNs + "Decision", request.Decision),
+                    new XElement(StarrNs + "PayableAmount", request.ApprovedAmount.ToString("0.00", CultureInfo.InvariantCulture)),
+                    new XElement(StarrNs + "Remarks", request.Remarks ?? string.Empty)),
                 ct);
 
-            var referenceId = FindValue(doc, "CoreReferenceId", "ReferenceId", "TransactionId", "RefId");
+            var referenceId = FindValue(doc, "ReferenceNumber", "CoreReferenceId", "ReferenceId", "TransactionId", "RefId");
             var statusRaw = FindValue(doc, "Status", "CoreStatus", "ClaimStatus", "Result");
             var errorText = FindValue(doc, "ErrorMessage", "Error", "FaultString");
 
@@ -217,13 +215,13 @@ public sealed class StarrSoapClient : ISoapCoreClient, IDisposable
         var (doc, latencyMs) = await ExecuteAuthenticatedAsync(
             "GetClaimStatus",
             token => new XElement(StarrNs + "GetClaimStatus",
-                new XElement("SessionToken", token),
-                new XElement("ClaimId", claimId)),
+                new XElement(StarrNs + "SessionToken", token),
+                new XElement(StarrNs + "ClaimId", claimId)),
             ct);
 
         return new SoapStatusResult(
             ClaimId: claimId,
-            CoreReferenceId: FindValue(doc, "CoreReferenceId", "ReferenceId", "TransactionId", "RefId"),
+            CoreReferenceId: FindValue(doc, "ReferenceNumber", "CoreReferenceId", "ReferenceId", "TransactionId", "RefId"),
             CoreStatusRaw: FindValue(doc, "Status", "CoreStatus", "ClaimStatus", "Result"),
             RawXml: doc.ToString(SaveOptions.DisableFormatting),
             LatencyMs: latencyMs);
@@ -273,8 +271,8 @@ public sealed class StarrSoapClient : ISoapCoreClient, IDisposable
             }
 
             var loginBody = new XElement(StarrNs + "Login",
-                new XElement("Username", _username),
-                new XElement("Password", _password));
+                new XElement(StarrNs + "Username", _username),
+                new XElement(StarrNs + "Password", _password));
 
             var (loginDoc, _) = await SendSoapAsync("Login", loginBody, ct, isLoginCall: true);
             var newToken = FindValue(loginDoc, "SessionToken", "Token", "SessionId", "AuthToken");
