@@ -9,6 +9,12 @@
 - Keep edits minimal, clean, and compiling. Stop immediately once `dotnet build` (and `dotnet test` if requested) passes.
 - Output a concise 5-line summary of files created/changed—no long explanations.
 
+## Git Auto-Commit Rule
+- After completing and verifying any bug fix or code update, you must stage and commit the changes to the local Git repository.
+- Run `git status` and `git diff` first to ensure no unintended files or secrets are included.
+- Stage the relevant files with `git add` and commit locally using a clear conventional commit message (e.g., `fix: <summary>` or `feat: <summary>`).
+- Do not push (`git push`) to a remote repository unless explicitly asked.
+
 ## Architecture Map
 - `docs/SYSTEM_DESIGN.md` — authoritative design spec
 - `db/001_schema.sql`, `db/002_hardening.sql` — authoritative PostgreSQL schema
