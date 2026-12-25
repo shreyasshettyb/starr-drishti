@@ -64,10 +64,8 @@ public sealed class DeterministicAdjudicationEngine
         "admission kit",
         "toiletries",
         "toiletry",
-        "attendant charge",
-        "attendant fee",
-        "attendant diet",
-        "attendant meal",
+        "attendant",
+        "diet",
         "documentation charge",
         "documentation fee",
         "glove",
@@ -461,9 +459,6 @@ public sealed class DeterministicAdjudicationEngine
 
     private static bool IsNonPayableItem(AdjudicationLineItemInput item)
     {
-        if (item.IsNonPayable)
-            return true;
-
         var cat = NormalizeCategory(item.ChargeCategory);
         if (cat is "non_payable" or "non-payable" or "nonpayable")
             return true;
