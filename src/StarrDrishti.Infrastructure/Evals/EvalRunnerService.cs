@@ -5,6 +5,10 @@ using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 using Microsoft.Extensions.Configuration;
 using Npgsql;
+using StarrDrishti.Application.Interfaces;
+using StarrDrishti.Domain.Adjudication;
+using StarrDrishti.Domain.Fraud;
+using StarrDrishti.Infrastructure.Adjudication;
 
 namespace StarrDrishti.Infrastructure.Evals;
 
@@ -62,11 +66,19 @@ public sealed class EvalRunnerService
 
     private readonly NpgsqlDataSource _dataSource;
     private readonly IConfiguration _config;
+    private readonly FraudDetectionService _fraudDetector;
+    private readonly DeterministicAdjudicationEngine _adjudicationEngine;
 
-    public EvalRunnerService(NpgsqlDataSource dataSource, IConfiguration config)
+    public EvalRunnerService(
+        NpgsqlDataSource dataSource,
+        IConfiguration config,
+        FraudDetectionService fraudDetector,
+        DeterministicAdjudicationEngine adjudicationEngine)
     {
         _dataSource = dataSource;
         _config = config;
+        _fraudDetector = fraudDetector;
+        _adjudicationEngine = adjudicationEngine;
     }
 
     public async Task<EvalRunSummary> RunAsync(string? ruleVersion = null, string? notes = null, CancellationToken ct = default)
@@ -91,7 +103,8 @@ public sealed class EvalRunnerService
         var datasetHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(goldJson))).ToLowerInvariant();
 
         var claimIds = indexEntries.Select(e => e.ClaimId).ToArray();
-        var actualMap = await LoadActualClaimsAsync(claimIds, ct);
+        var rules = await LoadRulesetAsync(activeRuleVersion, ct);
+        var actualMap = await LoadActualClaimsAsync(claimIds, rules, ct);
 
         var comparisons = new List<EvalClaimComparison>(indexEntries.Count);
         var decisionMatches = 0;
@@ -234,14 +247,32 @@ public sealed class EvalRunnerService
         return results;
     }
 
-    private async Task<Dictionary<string, ActualClaimRow>> LoadActualClaimsAsync(string[] claimIds, CancellationToken ct)
+    private async Task<RulesetConfig> LoadRulesetAsync(string ruleVersion, CancellationToken ct)
+    {
+        await using var cmd = _dataSource.CreateCommand("""
+            SELECT rules_json::text
+            FROM policy_rulesets
+            WHERE version = $1
+            """);
+        cmd.Parameters.AddWithValue(ruleVersion);
+        var json = await cmd.ExecuteScalarAsync(ct) as string
+            ?? throw new InvalidOperationException($"Policy ruleset '{ruleVersion}' not found in policy_rulesets.");
+        return RulesetConfig.FromJson(json);
+    }
+
+    private async Task<Dictionary<string, ActualClaimRow>> LoadActualClaimsAsync(
+        string[] claimIds,
+        RulesetConfig rules,
+        CancellationToken ct)
     {
         var map = new Dictionary<string, ActualClaimRow>(StringComparer.OrdinalIgnoreCase);
         if (claimIds.Length == 0)
             return map;
 
         await using var cmd = _dataSource.CreateCommand("""
-            SELECT external_claim_id, decision, payable_amount, billed_amount, extracted_fields::text
+            SELECT id, external_claim_id, decision, payable_amount, billed_amount,
+                   extracted_fields::text, policy_snapshot::text, network_hospital, claim_type,
+                   fraud_evidence::text
             FROM claims
             WHERE external_claim_id = ANY($1)
             """);
@@ -250,11 +281,16 @@ public sealed class EvalRunnerService
         await using var reader = await cmd.ExecuteReaderAsync(ct);
         while (await reader.ReadAsync(ct))
         {
-            var externalId = reader.GetString(0);
-            var decision = reader.IsDBNull(1) ? null : reader.GetString(1);
-            var payable = reader.IsDBNull(2) ? (decimal?)null : reader.GetDecimal(2);
-            var billed = reader.IsDBNull(3) ? (decimal?)null : reader.GetDecimal(3);
-            var extractedJson = reader.IsDBNull(4) ? "{}" : reader.GetString(4);
+            var claimId = reader.GetGuid(0);
+            var externalId = reader.GetString(1);
+            var decision = reader.IsDBNull(2) ? null : reader.GetString(2);
+            var payable = reader.IsDBNull(3) ? (decimal?)null : reader.GetDecimal(3);
+            var billed = reader.IsDBNull(4) ? (decimal?)null : reader.GetDecimal(4);
+            var extractedJson = reader.IsDBNull(5) ? "{}" : reader.GetString(5);
+            var policyJson = reader.IsDBNull(6) ? null : reader.GetString(6);
+            var networkHospital = !reader.IsDBNull(7) && reader.GetBoolean(7);
+            var claimType = reader.IsDBNull(8) ? "inpatient" : reader.GetString(8);
+            var fraudEvidenceJson = reader.IsDBNull(9) ? null : reader.GetString(9);
 
             string? patientName = null, admissionDate = null, dischargeDate = null, diagnosis = null;
             using (var doc = JsonDocument.Parse(extractedJson))
@@ -270,10 +306,133 @@ public sealed class EvalRunnerService
                     diagnosis = dx.GetString();
             }
 
+            // Re-run fraud detection & deterministic adjudication in-memory from stored extraction + policy snapshot.
+            // Never mutates claims, claim_adjudications, claim_line_items, or soap_sync_records.
+            if (!string.IsNullOrWhiteSpace(policyJson))
+            {
+                var extraction = JsonSerializer.Deserialize<ClaimExtractionResult>(extractedJson, JsonOptions);
+                var policySnapshot = JsonSerializer.Deserialize<PolicyMemberSnapshot>(policyJson, JsonOptions);
+
+                if (extraction is not null && policySnapshot is not null)
+                {
+                    var lineItems = extraction.LineItems ?? [];
+                    var docInputs = new List<FraudDocumentInput>();
+                    if (extraction.Documents is not null)
+                    {
+                        foreach (var doc in extraction.Documents)
+                        {
+                            var docLines = doc.LineItems is { Count: > 0 }
+                                ? doc.LineItems.Select(li => li.BilledAmount).ToList()
+                                : lineItems
+                                    .Where(li => string.Equals(li.DocumentFilename, doc.DocumentFilename, StringComparison.OrdinalIgnoreCase))
+                                    .Select(li => li.BilledAmount)
+                                    .ToList();
+
+                            docInputs.Add(new FraudDocumentInput(
+                                DocumentFilename: doc.DocumentFilename,
+                                AdmissionDate: PostgresFraudDetectionService.ParseDate(doc.AdmissionDate),
+                                DischargeDate: PostgresFraudDetectionService.ParseDate(doc.DischargeDate),
+                                PatientName: doc.PatientName,
+                                PatientAge: doc.PatientAge,
+                                BillNumber: doc.BillNumber,
+                                PrintedBillTotal: doc.PrintedBillTotal,
+                                LineItemAmounts: docLines));
+                        }
+                    }
+
+                    var crossClaimMatches = ExtractDuplicateBillMatches(fraudEvidenceJson);
+                    var fraudResult = _fraudDetector.Evaluate(new FraudEvaluationInput(
+                        ExtractedPatientName: extraction.PatientName,
+                        ExtractedPatientAge: extraction.PatientAge,
+                        MergedAdmissionDate: PostgresFraudDetectionService.ParseDate(extraction.AdmissionDate),
+                        MergedDischargeDate: PostgresFraudDetectionService.ParseDate(extraction.DischargeDate),
+                        ClaimPrintedBillTotal: extraction.PrintedBillTotal,
+                        ClaimLineItemsSum: lineItems.Sum(li => Math.Max(0m, li.BilledAmount)),
+                        PolicyPatientName: policySnapshot.PatientName,
+                        PolicyPatientAge: policySnapshot.Age,
+                        Documents: docInputs,
+                        CrossClaimMatches: crossClaimMatches));
+
+                    var lineInputs = lineItems
+                        .Select(li => new AdjudicationLineItemInput(
+                            Description: li.Description,
+                            ChargeCategory: li.ChargeCategory,
+                            BilledAmount: li.BilledAmount,
+                            IsNonPayable: li.IsNonPayable,
+                            BillKey: li.BillKey,
+                            DocumentFilename: li.DocumentFilename,
+                            SourcePage: li.SourcePage,
+                            Confidence: li.Confidence))
+                        .ToList();
+
+                    var adjResult = _adjudicationEngine.Adjudicate(new AdjudicationInput(
+                        Plan: policySnapshot.Plan ?? string.Empty,
+                        Age: policySnapshot.Age ?? extraction.PatientAge ?? 0,
+                        SumInsured: policySnapshot.SumInsured ?? 0m,
+                        PolicyStartDate: policySnapshot.PolicyStartDate,
+                        AdmissionDate: PostgresFraudDetectionService.ParseDate(extraction.AdmissionDate),
+                        DischargeDate: PostgresFraudDetectionService.ParseDate(extraction.DischargeDate),
+                        Diagnosis: extraction.PrimaryDiagnosis,
+                        LineItems: lineInputs,
+                        ClaimType: claimType,
+                        Network: networkHospital,
+                        RoomCategory: extraction.RoomCategory,
+                        LengthOfStayDays: extraction.LengthOfStayDays,
+                        FraudFlags: fraudResult.Flags,
+                        FraudReasons: fraudResult.Reasons,
+                        ClaimId: claimId.ToString()), rules);
+
+                    decision = adjResult.Decision;
+                    payable = adjResult.PayableAmount;
+                    billed = adjResult.BilledAmount;
+                }
+            }
+
             map[externalId] = new ActualClaimRow(decision, payable, billed, patientName, admissionDate, dischargeDate, diagnosis);
         }
 
         return map;
+    }
+
+    private static List<DuplicateFingerprintMatch>? ExtractDuplicateBillMatches(string? fraudEvidenceJson)
+    {
+        if (string.IsNullOrWhiteSpace(fraudEvidenceJson))
+            return null;
+
+        List<DuplicateFingerprintMatch>? matches = null;
+        using var doc = JsonDocument.Parse(fraudEvidenceJson);
+        if (doc.RootElement.ValueKind != JsonValueKind.Array)
+            return null;
+
+        foreach (var item in doc.RootElement.EnumerateArray())
+        {
+            if (!item.TryGetProperty("Signal", out var sigProp) && !item.TryGetProperty("signal", out sigProp))
+                continue;
+            if (!string.Equals(sigProp.GetString(), "duplicate_bill", StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            var fpType = "bill_number";
+            var fpHash = string.Empty;
+            var matchedClaimId = Guid.Empty;
+            string? matchedExternalClaimId = null;
+
+            if (item.TryGetProperty("Details", out var details) || item.TryGetProperty("details", out details))
+            {
+                if (details.TryGetProperty("fingerprint_type", out var t) && t.ValueKind == JsonValueKind.String)
+                    fpType = t.GetString() ?? fpType;
+                if (details.TryGetProperty("fingerprint_hash", out var h) && h.ValueKind == JsonValueKind.String)
+                    fpHash = h.GetString() ?? string.Empty;
+                if (details.TryGetProperty("matched_claim_id", out var cid) && cid.ValueKind == JsonValueKind.String)
+                    Guid.TryParse(cid.GetString(), out matchedClaimId);
+                if (details.TryGetProperty("matched_external_claim_id", out var ecid) && ecid.ValueKind == JsonValueKind.String)
+                    matchedExternalClaimId = ecid.GetString();
+            }
+
+            matches ??= [];
+            matches.Add(new DuplicateFingerprintMatch(fpType, fpHash, matchedClaimId, matchedExternalClaimId));
+        }
+
+        return matches;
     }
 
     private static (int Matched, int Total) CompareFields(GoldClaimEntry gold, ActualClaimRow? actual)
