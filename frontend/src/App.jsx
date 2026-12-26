@@ -13,6 +13,7 @@ import {
   retrySoapSync,
   runEval,
   submitDecision,
+  updateClaimNetwork,
   uploadClaim,
 } from './api.js';
 
@@ -29,6 +30,10 @@ function Badge({ children, tone = 'slate' }) {
       {children}
     </span>
   );
+}
+
+function claimTypeLabel(t) {
+  return String(t || '').toLowerCase() === 'daycare' ? 'Day-care' : 'Inpatient';
 }
 
 function decisionTone(d) {
@@ -221,7 +226,8 @@ function UploadClaimModal({ onClose, onUploaded }) {
 function EvalsView() {
   const [runs, setRuns] = useState([]);
   const [selectedRunId, setSelectedRunId] = useState(null);
-  const [ruleVersion, setRuleVersion] = useState('v1');
+  const [dataset, setDataset] = useState('gold_set_20');
+  const [ruleMode, setRuleMode] = useState('auto');
   const [notes, setNotes] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -251,7 +257,8 @@ function EvalsView() {
     setMsg('');
     try {
       const result = await runEval({
-        ruleVersion: ruleVersion.trim() || undefined,
+        dataset,
+        forceRuleVersion: ruleMode === 'auto' ? 'auto' : ruleMode,
         notes: notes.trim() || undefined,
         persist,
       });
@@ -278,12 +285,26 @@ function EvalsView() {
     <div className="space-y-4">
       <form onSubmit={handleRun} className="flex flex-wrap items-end gap-3 rounded-xl border border-slate-200 bg-white p-4">
         <div>
-          <label className="block text-xs font-medium text-slate-600">Rule Version</label>
-          <input
-            value={ruleVersion}
-            onChange={(e) => setRuleVersion(e.target.value)}
-            className="mt-1 w-28 rounded-lg border border-slate-300 px-3 py-1.5 text-sm"
-          />
+          <label className="block text-xs font-medium text-slate-600">Dataset</label>
+          <select
+            value={dataset}
+            onChange={(e) => setDataset(e.target.value)}
+            className="mt-1 w-40 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm"
+          >
+            <option value="gold_set_20">gold_set_20</option>
+            <option value="m7_eval_set">m7_eval_set</option>
+          </select>
+        </div>
+        <div>
+          <label className="block text-xs font-medium text-slate-600">Rule Mode</label>
+          <select
+            value={ruleMode}
+            onChange={(e) => setRuleMode(e.target.value)}
+            className="mt-1 w-52 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm"
+          >
+            <option value="auto">Auto (date-routed)</option>
+            <option value="v1">Force v1 (Before baseline)</option>
+          </select>
         </div>
         <div className="flex-1 min-w-[200px]">
           <label className="block text-xs font-medium text-slate-600">Notes</label>
@@ -426,6 +447,7 @@ function ClaimDetailView({ claimId, onBack }) {
   const [saveMsg, setSaveMsg] = useState('');
   const [saving, setSaving] = useState(false);
   const [readjudicating, setReadjudicating] = useState(false);
+  const [updatingNetwork, setUpdatingNetwork] = useState(false);
 
   const load = useCallback(async () => {
     setError('');
@@ -522,6 +544,21 @@ function ClaimDetailView({ claimId, onBack }) {
     }
   }
 
+  async function handleSetNetwork(isNetwork) {
+    setError('');
+    setSaveMsg('');
+    setUpdatingNetwork(true);
+    try {
+      await updateClaimNetwork(claimId, isNetwork);
+      setSaveMsg(`Hospital network status set to ${isNetwork ? 'Network' : 'Non-Network'} and claim re-adjudicated.`);
+      await load();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setUpdatingNetwork(false);
+    }
+  }
+
   async function handleReadjudicate(options = {}) {
     setError('');
     setSaveMsg('');
@@ -612,6 +649,7 @@ function ClaimDetailView({ claimId, onBack }) {
                   ? 'Retry'
                   : 'Re-adjudicate'}
           </button>
+          <Badge tone={claim.claim_type === 'daycare' ? 'blue' : 'slate'}>{claimTypeLabel(claim.claim_type)}</Badge>
           <Badge tone={claim.status === 'ready' ? 'green' : claim.status === 'failed' ? 'red' : 'blue'}>{claim.status}</Badge>
           {claim.decision && <Badge tone={decisionTone(claim.decision)}>{claim.decision}</Badge>}
           {fraud_flags?.length > 0 && fraud_flags.map((f) => <Badge key={f} tone="red">{f}</Badge>)}
@@ -677,6 +715,71 @@ function ClaimDetailView({ claimId, onBack }) {
               <div className="mt-1 text-base font-semibold text-emerald-700">{fmtMoney(claim.payable_amount)}</div>
             </div>
           </div>
+
+          {claim.decision_reason && (
+            <div className="rounded-xl border border-sky-200 bg-sky-50/70 p-3">
+              <div className="text-xs font-semibold text-sky-900">Decision Reason</div>
+              <p className="mt-1 text-xs text-sky-800">{claim.decision_reason}</p>
+            </div>
+          )}
+
+          {(() => {
+            const effNet = claim.effective_network_hospital ?? claim.network_hospital;
+            const isUnknown = effNet === null || effNet === undefined;
+            const isNet = effNet === true;
+            return (
+              <div className={`rounded-xl border p-3 ${isUnknown ? 'border-amber-300 bg-amber-50' : 'border-slate-200 bg-white'}`}>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="text-xs font-semibold text-slate-800">Hospital Network Status</div>
+                    <div className="mt-1 flex items-center gap-2 text-xs">
+                      <Badge tone={isUnknown ? 'amber' : isNet ? 'green' : 'red'}>
+                        {isUnknown ? 'Unknown' : isNet ? 'Network' : 'Non-Network'}
+                      </Badge>
+                      {claim.extracted_fields?.hospital_name && (
+                        <span className="text-slate-500">{claim.extracted_fields.hospital_name}</span>
+                      )}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={updatingNetwork || claim.status === 'processing'}
+                      onClick={() => handleSetNetwork(true)}
+                      className={`rounded-lg px-3 py-1 text-xs font-medium disabled:opacity-50 ${
+                        isNet
+                          ? 'bg-emerald-600 text-white'
+                          : isUnknown
+                            ? 'border border-emerald-600 bg-white text-emerald-700 hover:bg-emerald-50'
+                            : 'border border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+                      }`}
+                    >
+                      Network
+                    </button>
+                    <button
+                      type="button"
+                      disabled={updatingNetwork || claim.status === 'processing'}
+                      onClick={() => handleSetNetwork(false)}
+                      className={`rounded-lg px-3 py-1 text-xs font-medium disabled:opacity-50 ${
+                        effNet === false
+                          ? 'bg-rose-600 text-white'
+                          : isUnknown
+                            ? 'border border-rose-600 bg-white text-rose-700 hover:bg-rose-50'
+                            : 'border border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+                      }`}
+                    >
+                      Non-Network
+                    </button>
+                  </div>
+                </div>
+                {isUnknown && (
+                  <p className="mt-2 text-xs text-amber-800">
+                    Network status is unknown. Select Network or Non-Network to re-adjudicate this claim.
+                  </p>
+                )}
+              </div>
+            );
+          })()}
 
           <form onSubmit={handleSaveDecision} className="rounded-xl border border-slate-200 bg-white p-4 space-y-3">
             <h3 className="text-sm font-semibold text-slate-900">Officer Decision</h3>
@@ -1119,6 +1222,7 @@ export default function App() {
                     <th className="px-4 py-2.5">Claim ID</th>
                     <th className="px-4 py-2.5">Policy</th>
                     <th className="px-4 py-2.5">Patient</th>
+                    <th className="px-4 py-2.5">Type</th>
                     <th className="px-4 py-2.5">Status</th>
                     <th className="px-4 py-2.5">Decision</th>
                     <th className="px-4 py-2.5 text-right">Billed</th>
@@ -1129,9 +1233,9 @@ export default function App() {
                 </thead>
                 <tbody className="divide-y divide-slate-100">
                   {loading && claims.length === 0 ? (
-                    <tr><td colSpan={9} className="px-4 py-8 text-center text-slate-400">Loading…</td></tr>
+                    <tr><td colSpan={10} className="px-4 py-8 text-center text-slate-400">Loading…</td></tr>
                   ) : claims.length === 0 ? (
-                    <tr><td colSpan={9} className="px-4 py-8 text-center text-slate-400">No claims found.</td></tr>
+                    <tr><td colSpan={10} className="px-4 py-8 text-center text-slate-400">No claims found.</td></tr>
                   ) : (
                     claims.map((c) => (
                       <tr
@@ -1142,6 +1246,9 @@ export default function App() {
                         <td className="px-4 py-2.5 font-medium text-sky-700">{c.external_claim_id}</td>
                         <td className="px-4 py-2.5 text-slate-600">{c.policy_number}</td>
                         <td className="px-4 py-2.5 text-slate-700">{c.patient_name || '—'}</td>
+                        <td className="px-4 py-2.5">
+                          <Badge tone={c.claim_type === 'daycare' ? 'blue' : 'slate'}>{claimTypeLabel(c.claim_type)}</Badge>
+                        </td>
                         <td className="px-4 py-2.5">
                           <Badge tone={c.status === 'ready' ? 'green' : c.status === 'failed' ? 'red' : 'blue'}>{c.status}</Badge>
                         </td>

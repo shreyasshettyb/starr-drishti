@@ -35,7 +35,7 @@ public sealed class ClaimIntakeRepository(NpgsqlDataSource dataSource)
             {
                 Guid existingId = existingReader.GetGuid(0);
                 string existingPolicy = existingReader.GetString(1);
-                bool existingNetwork = existingReader.GetBoolean(2);
+                bool? existingNetwork = existingReader.IsDBNull(2) ? null : existingReader.GetBoolean(2);
                 string existingClaimType = existingReader.GetString(3);
                 int existingVersion = existingReader.GetInt32(4);
                 string existingStatus = existingReader.GetString(5);
@@ -103,7 +103,7 @@ public sealed class ClaimIntakeRepository(NpgsqlDataSource dataSource)
         {
             cmd.Parameters.AddWithValue("externalClaimId", externalClaimId);
             cmd.Parameters.AddWithValue("policyNumber", policyNumber);
-            cmd.Parameters.AddWithValue("networkHospital", req.Network);
+            cmd.Parameters.AddWithValue("networkHospital", (object?)req.Network ?? DBNull.Value);
             cmd.Parameters.AddWithValue("claimType", claimType);
             cmd.Parameters.AddWithValue("ruleVersion", ruleVersion);
 
@@ -210,6 +210,7 @@ public sealed class ClaimIntakeRepository(NpgsqlDataSource dataSource)
         JsonElement extractedElement = doc.RootElement.Clone();
 
         EvalClaimResult? result = null;
+        string claimType = reader.IsDBNull(4) ? "inpatient" : reader.GetString(4);
         if (string.Equals(status, "ready", StringComparison.OrdinalIgnoreCase) || decision is not null)
         {
             result = new EvalClaimResult(
@@ -222,7 +223,8 @@ public sealed class ClaimIntakeRepository(NpgsqlDataSource dataSource)
                     Diagnosis: TryGetString(extractedElement, "primary_diagnosis", "diagnosis"),
                     TotalBilled: TryGetDecimal(extractedElement, "printed_bill_total", "total_billed") ?? billedAmount
                 ),
-                FraudFlags: fraudFlags
+                FraudFlags: fraudFlags,
+                ClaimType: claimType
             );
         }
 
@@ -230,8 +232,8 @@ public sealed class ClaimIntakeRepository(NpgsqlDataSource dataSource)
             ClaimId: reader.GetString(1),
             Id: reader.GetGuid(0),
             PolicyNumber: reader.GetString(2),
-            Network: reader.GetBoolean(3),
-            ClaimType: reader.GetString(4),
+            Network: reader.IsDBNull(3) ? null : reader.GetBoolean(3),
+            ClaimType: claimType,
             Status: status,
             Stage: reader.GetString(6),
             SubmissionVersion: reader.GetInt32(7),

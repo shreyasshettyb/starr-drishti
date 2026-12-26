@@ -7,7 +7,7 @@ public sealed record EvalClaimIntakeRequest(
     [property: JsonPropertyName("claim_id")] string ClaimId,
     [property: JsonPropertyName("policy_number")] string PolicyNumber,
     [property: JsonPropertyName("files")] List<string> Files,
-    [property: JsonPropertyName("network")] bool Network = true,
+    [property: JsonPropertyName("network")] bool? Network = true,
     [property: JsonPropertyName("claim_type")] string ClaimType = "inpatient"
 );
 
@@ -35,14 +35,15 @@ public sealed record EvalClaimResult(
     [property: JsonPropertyName("decision")] string? Decision,
     [property: JsonPropertyName("payable_amount")] decimal? PayableAmount,
     [property: JsonPropertyName("fields")] EvalClaimFields Fields,
-    [property: JsonPropertyName("fraud_flags")] string[] FraudFlags
+    [property: JsonPropertyName("fraud_flags")] string[] FraudFlags,
+    [property: JsonPropertyName("claim_type")] string ClaimType = "inpatient"
 );
 
 public sealed record EvalClaimStatusResponse(
     [property: JsonPropertyName("claim_id")] string ClaimId,
     [property: JsonPropertyName("id")] Guid Id,
     [property: JsonPropertyName("policy_number")] string PolicyNumber,
-    [property: JsonPropertyName("network")] bool Network,
+    [property: JsonPropertyName("network")] bool? Network,
     [property: JsonPropertyName("claim_type")] string ClaimType,
     [property: JsonPropertyName("status")] string Status,
     [property: JsonPropertyName("stage")] string Stage,

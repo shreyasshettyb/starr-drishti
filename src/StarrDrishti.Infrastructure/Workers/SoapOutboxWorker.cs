@@ -125,6 +125,10 @@ public sealed class SoapOutboxWorker : BackgroundService
                 return false;
         }
 
+        // Use an isolated 40s grace token so SIGTERM lets the in-flight SOAP submission finish cleanly.
+        using var graceCts = new CancellationTokenSource(TimeSpan.FromSeconds(40));
+        var graceToken = graceCts.Token;
+
         var result = await _soapClient.SubmitClaimDecisionAsync(
             new SoapDecisionRequest(
                 ClaimId: item.ExternalClaimId,
@@ -134,9 +138,9 @@ public sealed class SoapOutboxWorker : BackgroundService
                 DeductedAmount: item.DeductedAmount,
                 RequestId: item.IdempotencyKey,
                 Remarks: item.Remarks),
-            ct);
+            graceToken);
 
-        await RecordOutcomeAsync(item, result, ct);
+        await RecordOutcomeAsync(item, result, graceToken);
         return true;
     }
 

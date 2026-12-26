@@ -222,12 +222,15 @@ public sealed class PostgresAdjudicationEngine : IAdjudicationEngine
         FraudEvaluationResult? fraudResult = null,
         CancellationToken ct = default)
     {
-        var rules = await LoadRulesetAsync(ruleVersion, ct);
+        var admissionDate = PostgresFraudDetectionService.ParseDate(extraction.AdmissionDate);
+        var rules = await ResolveRulesetForAdmissionDateAsync(admissionDate, ruleVersion, ct);
 
         var (networkHospital, claimType, decisionVersion) = await LoadClaimMetadataAsync(claimId, ct);
         var docIdByName = documents
             .GroupBy(d => d.OriginalFilename, StringComparer.OrdinalIgnoreCase)
             .ToDictionary(g => g.Key, g => g.First().DocumentId, StringComparer.OrdinalIgnoreCase);
+
+        var dischargeSummaryTexts = ExtractPageTexts(extraction);
 
         var lineInputs = (extraction.LineItems ?? [])
             .Select(li => new AdjudicationLineItemInput(
@@ -246,7 +249,7 @@ public sealed class PostgresAdjudicationEngine : IAdjudicationEngine
             Age: policySnapshot.Age ?? extraction.PatientAge ?? 0,
             SumInsured: policySnapshot.SumInsured ?? 0m,
             PolicyStartDate: policySnapshot.PolicyStartDate,
-            AdmissionDate: PostgresFraudDetectionService.ParseDate(extraction.AdmissionDate),
+            AdmissionDate: admissionDate,
             DischargeDate: PostgresFraudDetectionService.ParseDate(extraction.DischargeDate),
             Diagnosis: extraction.PrimaryDiagnosis,
             LineItems: lineInputs,
@@ -256,7 +259,9 @@ public sealed class PostgresAdjudicationEngine : IAdjudicationEngine
             LengthOfStayDays: extraction.LengthOfStayDays,
             FraudFlags: fraudResult?.Flags,
             FraudReasons: fraudResult?.Reasons,
-            ClaimId: claimId.ToString());
+            ClaimId: claimId.ToString(),
+            HospitalName: extraction.HospitalName,
+            DischargeSummaryTexts: dischargeSummaryTexts);
 
         var result = _engine.Adjudicate(input, rules);
 
@@ -317,15 +322,18 @@ public sealed class PostgresAdjudicationEngine : IAdjudicationEngine
         await using (var insertAdj = new NpgsqlCommand("""
             INSERT INTO claim_adjudications (
                 claim_id, decision_version, rule_version, decision,
-                billed_amount, deducted_amount, payable_amount, line_items_json
+                billed_amount, deducted_amount, payable_amount, line_items_json,
+                claim_type, decision_reason
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10)
             ON CONFLICT (claim_id, decision_version, rule_version) DO UPDATE SET
                 decision = EXCLUDED.decision,
                 billed_amount = EXCLUDED.billed_amount,
                 deducted_amount = EXCLUDED.deducted_amount,
                 payable_amount = EXCLUDED.payable_amount,
-                line_items_json = EXCLUDED.line_items_json
+                line_items_json = EXCLUDED.line_items_json,
+                claim_type = EXCLUDED.claim_type,
+                decision_reason = EXCLUDED.decision_reason
             """, conn, tx))
         {
             insertAdj.Parameters.AddWithValue(claimId);
@@ -336,6 +344,8 @@ public sealed class PostgresAdjudicationEngine : IAdjudicationEngine
             insertAdj.Parameters.AddWithValue(result.DeductedAmount);
             insertAdj.Parameters.AddWithValue(result.PayableAmount);
             insertAdj.Parameters.AddWithValue(snapshotJson);
+            insertAdj.Parameters.AddWithValue(result.ClaimType);
+            insertAdj.Parameters.AddWithValue(result.Reason);
             await insertAdj.ExecuteNonQueryAsync(ct);
         }
 
@@ -345,7 +355,10 @@ public sealed class PostgresAdjudicationEngine : IAdjudicationEngine
             SET decision = $2,
                 billed_amount = $3,
                 deducted_amount = $4,
-                payable_amount = $5
+                payable_amount = $5,
+                rule_version = $6,
+                claim_type = $7,
+                decision_reason = $8
             WHERE id = $1
             """, conn, tx))
         {
@@ -354,6 +367,9 @@ public sealed class PostgresAdjudicationEngine : IAdjudicationEngine
             updateClaim.Parameters.AddWithValue(result.BilledAmount);
             updateClaim.Parameters.AddWithValue(result.DeductedAmount);
             updateClaim.Parameters.AddWithValue(result.PayableAmount);
+            updateClaim.Parameters.AddWithValue(result.RuleVersion);
+            updateClaim.Parameters.AddWithValue(result.ClaimType);
+            updateClaim.Parameters.AddWithValue(result.Reason);
             await updateClaim.ExecuteNonQueryAsync(ct);
         }
 
@@ -375,20 +391,55 @@ public sealed class PostgresAdjudicationEngine : IAdjudicationEngine
         return result;
     }
 
-    private async Task<RulesetConfig> LoadRulesetAsync(string ruleVersion, CancellationToken ct)
+    private async Task<RulesetConfig> ResolveRulesetForAdmissionDateAsync(
+        DateOnly? admissionDate,
+        string fallbackVersion,
+        CancellationToken ct)
     {
-        await using var cmd = _dataSource.CreateCommand("""
+        var rulesets = new List<RulesetConfig>();
+        await using (var cmd = _dataSource.CreateCommand("""
             SELECT rules_json::text
             FROM policy_rulesets
-            WHERE version = $1
-            """);
-        cmd.Parameters.AddWithValue(ruleVersion);
-        var json = await cmd.ExecuteScalarAsync(ct) as string
-            ?? throw new InvalidOperationException($"Policy ruleset '{ruleVersion}' not found in policy_rulesets.");
-        return RulesetConfig.FromJson(json);
+            ORDER BY effective_from ASC, version ASC
+            """))
+        {
+            await using var reader = await cmd.ExecuteReaderAsync(ct);
+            while (await reader.ReadAsync(ct))
+            {
+                if (!reader.IsDBNull(0))
+                    rulesets.Add(RulesetConfig.FromJson(reader.GetString(0)));
+            }
+        }
+
+        if (rulesets.Count == 0)
+            throw new InvalidOperationException($"Policy ruleset '{fallbackVersion}' not found in policy_rulesets.");
+
+        return RulesetConfig.ResolveForAdmissionDate(rulesets, admissionDate);
     }
 
-    private async Task<(bool NetworkHospital, string ClaimType, int DecisionVersion)> LoadClaimMetadataAsync(
+    internal static List<string> ExtractPageTexts(ClaimExtractionResult extraction)
+    {
+        var texts = new List<string>();
+        if (extraction.Documents is null)
+            return texts;
+
+        foreach (var doc in extraction.Documents)
+        {
+            if (doc.Pages is null)
+                continue;
+            foreach (var page in doc.Pages)
+            {
+                if (!string.IsNullOrWhiteSpace(page.EnglishText))
+                    texts.Add(page.EnglishText);
+                if (!string.IsNullOrWhiteSpace(page.RawScriptText))
+                    texts.Add(page.RawScriptText);
+            }
+        }
+
+        return texts;
+    }
+
+    private async Task<(bool? NetworkHospital, string ClaimType, int DecisionVersion)> LoadClaimMetadataAsync(
         Guid claimId,
         CancellationToken ct)
     {
@@ -402,6 +453,7 @@ public sealed class PostgresAdjudicationEngine : IAdjudicationEngine
         if (!await reader.ReadAsync(ct))
             throw new InvalidOperationException($"Claim '{claimId}' not found.");
 
-        return (reader.GetBoolean(0), reader.GetString(1), reader.GetInt32(2));
+        bool? network = reader.IsDBNull(0) ? null : reader.GetBoolean(0);
+        return (network, reader.GetString(1), reader.GetInt32(2));
     }
 }

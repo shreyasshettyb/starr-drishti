@@ -1,4 +1,4 @@
-﻿using System.Security.Cryptography;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.Configuration;
@@ -125,9 +125,12 @@ public sealed class DatabaseMigrator(
 
             string version = root.GetProperty("version").GetString()
                 ?? throw new InvalidOperationException($"Missing 'version' in {file}");
-            DateOnly effectiveFrom = root.TryGetProperty("effectiveFrom", out var ef) && ef.GetString() is string efStr
-                ? DateOnly.Parse(efStr)
-                : new DateOnly(2024, 1, 1);
+            DateOnly effectiveFrom =
+                (root.TryGetProperty("effective_from", out var efs) && efs.GetString() is string efsStr && DateOnly.TryParse(efsStr, out var d1))
+                    ? d1
+                    : (root.TryGetProperty("effectiveFrom", out var ef) && ef.GetString() is string efStr && DateOnly.TryParse(efStr, out var d2))
+                        ? d2
+                        : new DateOnly(2020, 1, 1);
             string changelogNote = $"Loaded from {Path.GetFileName(file)}";
 
             const string sql = """

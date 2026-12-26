@@ -77,6 +77,7 @@ public sealed class ClaimIngestionWorker : BackgroundService
         while (!stoppingToken.IsCancellationRequested)
         {
             ClaimLease? lease = null;
+            CancellationTokenSource? graceCts = null;
             try
             {
                 lease = await TryAcquireNextLeaseAsync(stoppingToken);
@@ -86,27 +87,48 @@ public sealed class ClaimIngestionWorker : BackgroundService
                     continue;
                 }
 
-                await ProcessClaimAsync(lease, stoppingToken);
+                // Use an isolated 40s grace token so SIGTERM lets the in-flight claim drain cleanly.
+                graceCts = new CancellationTokenSource(TimeSpan.FromSeconds(40));
+                await ProcessClaimAsync(lease, graceCts.Token);
+            }
+            catch (OperationCanceledException) when (lease is not null && graceCts is not null && graceCts.IsCancellationRequested)
+            {
+                await ReleaseLeaseWithoutPenaltyAsync(lease);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
+                if (lease is not null)
+                {
+                    await ReleaseLeaseWithoutPenaltyAsync(lease);
+                }
                 break;
             }
             catch (GeminiRateLimitException ex) when (lease is not null)
             {
-                await RequeueForRateLimitAsync(lease, ex, stoppingToken);
+                await RequeueForRateLimitAsync(lease, ex, CancellationToken.None);
             }
             catch (Exception ex)
             {
                 if (lease is not null)
                 {
-                    await MarkFailedOrRetryAsync(lease, ex, stoppingToken);
+                    await MarkFailedOrRetryAsync(lease, ex, CancellationToken.None);
                 }
                 else
                 {
                     _logger.LogError(ex, "Unhandled error polling claims queue.");
-                    await Task.Delay(PollInterval, stoppingToken);
+                    try
+                    {
+                        await Task.Delay(PollInterval, stoppingToken);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        break;
+                    }
                 }
+            }
+            finally
+            {
+                graceCts?.Dispose();
             }
         }
     }
@@ -452,6 +474,31 @@ public sealed class ClaimIngestionWorker : BackgroundService
         cmd.Parameters.AddWithValue(lease.LeaseToken);
         cmd.Parameters.AddWithValue(timingsJson);
         await cmd.ExecuteNonQueryAsync(ct);
+    }
+
+    private async Task ReleaseLeaseWithoutPenaltyAsync(ClaimLease lease)
+    {
+        _logger.LogWarning("Claim {ClaimId} interrupted during shutdown drain; releasing lease without incrementing attempt_count.",
+            lease.ClaimId);
+        try
+        {
+            await using var cmd = _dataSource.CreateCommand("""
+                UPDATE claims
+                SET status = 'queued',
+                    locked_by = NULL,
+                    locked_until = NULL,
+                    lease_token = NULL,
+                    attempt_count = GREATEST(0, attempt_count - 1)
+                WHERE id = $1 AND lease_token = $2
+                """);
+            cmd.Parameters.AddWithValue(lease.ClaimId);
+            cmd.Parameters.AddWithValue(lease.LeaseToken);
+            await cmd.ExecuteNonQueryAsync(CancellationToken.None);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to release lease for claim {ClaimId} during shutdown.", lease.ClaimId);
+        }
     }
 
     private async Task RequeueForRateLimitAsync(ClaimLease lease, GeminiRateLimitException ex, CancellationToken ct)

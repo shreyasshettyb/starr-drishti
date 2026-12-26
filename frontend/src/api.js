@@ -154,9 +154,23 @@ export async function readjudicateClaim(id, { ruleVersion, forceOverride, force 
   return res.json();
 }
 
-export async function runEval({ ruleVersion, notes, persist } = {}) {
+export async function updateClaimNetwork(id, network) {
+  const res = await apiFetch(`/api/claims/${id}/network`, {
+    method: 'PATCH',
+    body: JSON.stringify({ network }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.error || 'Failed to update hospital network status.');
+  }
+  return res.json();
+}
+
+export async function runEval({ ruleVersion, forceRuleVersion, dataset, notes, persist } = {}) {
   const params = new URLSearchParams();
   if (ruleVersion) params.set('ruleVersion', ruleVersion);
+  if (forceRuleVersion) params.set('forceRuleVersion', forceRuleVersion);
+  if (dataset) params.set('dataset', dataset);
   if (notes) params.set('notes', notes);
   if (persist) params.set('persist', 'true');
   const qs = params.toString();

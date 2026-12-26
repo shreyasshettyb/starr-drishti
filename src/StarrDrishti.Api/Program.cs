@@ -59,14 +59,26 @@ builder.Services.AddHttpClient(StarrSoapClient.HttpClientName, client =>
 .AddHttpMessageHandler(sp => new SoapResilienceHandler(
     sp.GetService<ILogger<SoapResilienceHandler>>()));
 
+var runMode = (builder.Configuration["RUN_MODE"] ?? "all").Trim().ToLowerInvariant();
+var runApi = runMode is "all" or "api";
+var runWorkers = runMode is "all" or "worker";
+
+builder.Services.Configure<HostOptions>(options =>
+{
+    options.ShutdownTimeout = TimeSpan.FromSeconds(45);
+});
+
 builder.Services.AddSingleton<ISoapCoreClient, StarrSoapClient>();
 builder.Services.AddSingleton<DeterministicAdjudicationEngine>();
 builder.Services.AddSingleton<FraudDetectionService>();
 builder.Services.AddScoped<IFraudDetectionService, PostgresFraudDetectionService>();
 builder.Services.AddScoped<IAdjudicationEngine, PostgresAdjudicationEngine>();
 builder.Services.AddScoped<EvalRunnerService>();
-builder.Services.AddHostedService<ClaimIngestionWorker>();
-builder.Services.AddHostedService<SoapOutboxWorker>();
+if (runWorkers)
+{
+    builder.Services.AddHostedService<ClaimIngestionWorker>();
+    builder.Services.AddHostedService<SoapOutboxWorker>();
+}
 
 // JWT Authentication (Zone 2 — Officer Workbench APIs)
 var isMigrateOnly = args.Contains("--migrate-only", StringComparer.OrdinalIgnoreCase);
@@ -182,11 +194,14 @@ app.Use(async (context, next) =>
     await next();
 });
 
-app.UseDefaultFiles();
-app.UseStaticFiles();
-app.UseCors("WorkbenchCors");
-app.UseAuthentication();
-app.UseAuthorization();
+if (runApi)
+{
+    app.UseDefaultFiles();
+    app.UseStaticFiles();
+    app.UseCors("WorkbenchCors");
+    app.UseAuthentication();
+    app.UseAuthorization();
+}
 
 // One-shot migration & seed mode for the Docker Compose `migrate` service
 if (args.Contains("--migrate-only", StringComparer.OrdinalIgnoreCase))
@@ -277,11 +292,18 @@ app.MapGet("/api/health", async (NpgsqlDataSource ds, CancellationToken ct) =>
     {
         status = "healthy",
         service = "StarrDrishti",
+        run_mode = runMode,
         rule_version = activeRuleVersion,
         eval_hook_enabled = evalHookEnabled,
         timestamp = DateTimeOffset.UtcNow
     });
 });
+
+if (!runApi)
+{
+    app.Run();
+    return;
+}
 
 // Zone 1: Evaluation Intake Hook
 app.MapPost("/api/eval/claims", async (
@@ -339,15 +361,17 @@ app.MapGet("/api/debug/soap/{policyNumber}", async (
 });
 #endif
 
-// Zone 2 (JWT-Protected): Evaluation runner endpoints (gold_set_20)
+// Zone 2 (JWT-Protected): Evaluation runner endpoints (gold_set_20 / m7_eval_set)
 app.MapPost("/api/evals/run", async (
     EvalRunnerService evalRunner,
     string? ruleVersion,
+    string? forceRuleVersion,
+    string? dataset,
     string? notes,
     bool? persist,
     CancellationToken ct) =>
 {
-    var summary = await evalRunner.RunAsync(ruleVersion, notes, persist ?? false, ct);
+    var summary = await evalRunner.RunAsync(ruleVersion, notes, persist ?? false, dataset, forceRuleVersion, ct);
     return Results.Ok(summary);
 })
 .RequireAuthorization("OfficerOrAdmin");
@@ -437,7 +461,10 @@ app.MapGet("/api/claims", async (
             c.payable_amount,
             c.fraud_flags,
             (SELECT s.soap_status FROM soap_sync_records s WHERE s.claim_id = c.id ORDER BY s.decision_version DESC, s.created_at DESC LIMIT 1) AS soap_status,
-            c.created_at
+            c.created_at,
+            c.claim_type,
+            c.network_hospital,
+            c.decision_reason
         FROM claims c
         {whereSql}
         ORDER BY c.created_at DESC
@@ -460,7 +487,11 @@ app.MapGet("/api/claims", async (
             payable_amount = reader.IsDBNull(7) ? (decimal?)null : reader.GetDecimal(7),
             fraud_flags = reader.IsDBNull(8) ? Array.Empty<string>() : reader.GetFieldValue<string[]>(8),
             soap_status = reader.IsDBNull(9) ? null : reader.GetString(9),
-            created_at = reader.GetFieldValue<DateTimeOffset>(10)
+            created_at = reader.GetFieldValue<DateTimeOffset>(10),
+            claim_type = reader.IsDBNull(11) ? "inpatient" : reader.GetString(11),
+            network_hospital = reader.IsDBNull(12) ? (bool?)null : reader.GetBoolean(12),
+            effective_network_hospital = reader.IsDBNull(12) ? (bool?)null : reader.GetBoolean(12),
+            decision_reason = reader.IsDBNull(13) ? null : reader.GetString(13)
         });
     }
 
@@ -485,7 +516,8 @@ app.MapGet("/api/claims/{id:guid}", async (
             reviewed_by_user_id, reviewed_at,
             policy_snapshot::text, extracted_fields::text, fraud_flags, fraud_evidence::text,
             stage_timings_ms::text, llm_tokens_in, llm_tokens_out,
-            error_message, created_at, updated_at, completed_at, submission_version
+            error_message, created_at, updated_at, completed_at, submission_version,
+            decision_reason
         FROM claims
         WHERE id = @id;
         """, conn))
@@ -496,14 +528,44 @@ app.MapGet("/api/claims/{id:guid}", async (
             return Results.NotFound(new { error = $"Claim '{id}' not found." });
 
         currentSubmissionVersion = r.GetInt32(28);
+        bool? networkHospital = r.IsDBNull(4) ? null : r.GetBoolean(4);
+        var extractedJson = r.GetString(18);
+        bool? effectiveNetworkHospital = networkHospital;
+        if (!effectiveNetworkHospital.HasValue)
+        {
+            var ruleVer = r.GetString(9);
+            await using var rsConn = await ds.OpenConnectionAsync(ct);
+            await using var rsCmd = new NpgsqlCommand("SELECT rules_json::text FROM policy_rulesets WHERE version = @v", rsConn);
+            rsCmd.Parameters.AddWithValue("v", ruleVer);
+            var rsJson = await rsCmd.ExecuteScalarAsync(ct) as string;
+            if (!string.IsNullOrWhiteSpace(rsJson))
+            {
+                var rulesCfg = RulesetConfig.FromJson(rsJson);
+                using var extDoc = System.Text.Json.JsonDocument.Parse(extractedJson);
+                if (extDoc.RootElement.ValueKind == System.Text.Json.JsonValueKind.Object &&
+                    extDoc.RootElement.TryGetProperty("hospital_name", out var hn) &&
+                    hn.ValueKind == System.Text.Json.JsonValueKind.String)
+                {
+                    var hospName = hn.GetString()?.Trim();
+                    if (!string.IsNullOrWhiteSpace(hospName) &&
+                        rulesCfg.NetworkHospitals.Any(h => string.Equals(h.Trim(), hospName, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        effectiveNetworkHospital = true;
+                    }
+                }
+            }
+        }
+
         claim = new
         {
             id = r.GetGuid(0),
             external_claim_id = r.GetString(1),
             source = r.GetString(2),
             policy_number = r.GetString(3),
-            network_hospital = r.GetBoolean(4),
+            network_hospital = networkHospital,
+            effective_network_hospital = effectiveNetworkHospital,
             claim_type = r.GetString(5),
+            decision_reason = r.IsDBNull(29) ? null : r.GetString(29),
             status = r.GetString(6),
             stage = r.GetString(7),
             decision_version = r.GetInt32(8),
@@ -516,7 +578,7 @@ app.MapGet("/api/claims/{id:guid}", async (
             reviewed_by_user_id = r.IsDBNull(15) ? (Guid?)null : r.GetGuid(15),
             reviewed_at = r.IsDBNull(16) ? (DateTimeOffset?)null : r.GetFieldValue<DateTimeOffset>(16),
             policy_snapshot = System.Text.Json.JsonSerializer.Deserialize<object>(r.GetString(17)),
-            extracted_fields = System.Text.Json.JsonSerializer.Deserialize<object>(r.GetString(18)),
+            extracted_fields = System.Text.Json.JsonSerializer.Deserialize<object>(extractedJson),
             fraud_flags = r.IsDBNull(19) ? Array.Empty<string>() : r.GetFieldValue<string[]>(19),
             fraud_evidence = System.Text.Json.JsonSerializer.Deserialize<object>(r.GetString(20)),
             stage_timings_ms = System.Text.Json.JsonSerializer.Deserialize<object>(r.GetString(21)),
@@ -799,6 +861,88 @@ app.MapGet("/api/claims/{id:guid}/documents/{docId:guid}/file", async (
 
     var stream = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, useAsync: true);
     return Results.File(stream, contentType, filename, enableRangeProcessing: true);
+})
+.RequireAuthorization("OfficerOrAdmin");
+
+app.MapPatch("/api/claims/{id:guid}/network", async (
+    Guid id,
+    UpdateNetworkRequest req,
+    ClaimsPrincipal user,
+    NpgsqlDataSource ds,
+    EvalRunnerService evalRunner,
+    CancellationToken ct) =>
+{
+    var subClaim = user.FindFirst(JwtRegisteredClaimNames.Sub)?.Value;
+    Guid? userId = Guid.TryParse(subClaim, out var parsedUid) ? parsedUid : null;
+    var actorLabel = user.FindFirst(JwtRegisteredClaimNames.Email)?.Value
+        ?? user.FindFirst(JwtRegisteredClaimNames.Name)?.Value
+        ?? "officer";
+
+    await using var conn = await ds.OpenConnectionAsync(ct);
+    await using var tx = await conn.BeginTransactionAsync(ct);
+
+    bool? previousNetwork;
+    await using (var selCmd = new NpgsqlCommand("SELECT network_hospital FROM claims WHERE id = @id FOR UPDATE;", conn, tx))
+    {
+        selCmd.Parameters.AddWithValue("id", id);
+        await using var r = await selCmd.ExecuteReaderAsync(ct);
+        if (!await r.ReadAsync(ct))
+            return Results.NotFound(new { error = $"Claim '{id}' not found." });
+        previousNetwork = r.IsDBNull(0) ? null : r.GetBoolean(0);
+    }
+
+    await using (var updCmd = new NpgsqlCommand("""
+        UPDATE claims
+        SET network_hospital = @network,
+            updated_at = now()
+        WHERE id = @id;
+        """, conn, tx))
+    {
+        updCmd.Parameters.AddWithValue("id", id);
+        updCmd.Parameters.AddWithValue("network", req.Network);
+        await updCmd.ExecuteNonQueryAsync(ct);
+    }
+
+    var auditPayload = System.Text.Json.JsonSerializer.Serialize(new
+    {
+        previous_network_hospital = previousNetwork,
+        new_network_hospital = req.Network
+    });
+
+    await using (var auditCmd = new NpgsqlCommand("""
+        INSERT INTO audit_events (claim_id, actor_type, actor_user_id, actor_label, event_type, payload_json)
+        VALUES (@id, 'user', @userId, @actorLabel, 'network_status_updated', @payload::jsonb);
+        """, conn, tx))
+    {
+        auditCmd.Parameters.AddWithValue("id", id);
+        auditCmd.Parameters.AddWithValue("userId", (object?)userId ?? DBNull.Value);
+        auditCmd.Parameters.AddWithValue("actorLabel", actorLabel);
+        auditCmd.Parameters.AddWithValue("payload", auditPayload);
+        await auditCmd.ExecuteNonQueryAsync(ct);
+    }
+
+    await tx.CommitAsync(ct);
+
+    try
+    {
+        var readj = await evalRunner.ReAdjudicateClaimAsync(
+            id,
+            ruleVersion: null,
+            forceOverride: true,
+            force: false,
+            allowRequeue: false,
+            ct);
+        return Results.Ok(new
+        {
+            id,
+            network_hospital = req.Network,
+            readjudication = readj
+        });
+    }
+    catch (KeyNotFoundException ex)
+    {
+        return Results.NotFound(new { error = ex.Message });
+    }
 })
 .RequireAuthorization("OfficerOrAdmin");
 
@@ -1266,6 +1410,8 @@ static bool IsSafeExternalUrl(string rawUrl)
 }
 
 sealed record LoginRequest(string Email, string Password);
+sealed record UpdateNetworkRequest(
+    [property: System.Text.Json.Serialization.JsonPropertyName("network")] bool Network);
 sealed record OfficerDecisionRequest(
     [property: System.Text.Json.Serialization.JsonPropertyName("decision")] string Decision,
     [property: System.Text.Json.Serialization.JsonPropertyName("payable_amount")] decimal PayableAmount,

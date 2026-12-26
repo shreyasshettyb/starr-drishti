@@ -22,7 +22,8 @@ public sealed record GoldClaimEntry(
     [property: JsonPropertyName("admission_date")] string? AdmissionDate,
     [property: JsonPropertyName("discharge_date")] string? DischargeDate,
     [property: JsonPropertyName("diagnosis")] string? Diagnosis,
-    [property: JsonPropertyName("total_billed")] decimal? TotalBilled);
+    [property: JsonPropertyName("total_billed")] decimal? TotalBilled,
+    [property: JsonPropertyName("expected_claim_type")] string? ExpectedClaimType = null);
 
 public sealed record ClaimIndexEntry(
     [property: JsonPropertyName("claim_id")] string ClaimId,
@@ -55,7 +56,11 @@ public sealed record EvalClaimComparison(
     [property: JsonPropertyName("abs_error")] decimal AbsError,
     [property: JsonPropertyName("exact_match")] bool ExactMatch,
     [property: JsonPropertyName("fields_matched")] int FieldsMatched,
-    [property: JsonPropertyName("fields_total")] int FieldsTotal);
+    [property: JsonPropertyName("fields_total")] int FieldsTotal,
+    [property: JsonPropertyName("expected_claim_type")] string? ExpectedClaimType = null,
+    [property: JsonPropertyName("actual_claim_type")] string? ActualClaimType = null,
+    [property: JsonPropertyName("claim_type_match")] bool? ClaimTypeMatch = null,
+    [property: JsonPropertyName("rule_version")] string? RuleVersion = null);
 
 public sealed class ReAdjudicateConflictException(string message) : Exception(message);
 
@@ -101,29 +106,56 @@ public sealed class EvalRunnerService
         _adjudicationEngine = adjudicationEngine;
     }
 
-    public async Task<EvalRunSummary> RunAsync(string? ruleVersion = null, string? notes = null, bool persist = false, CancellationToken ct = default)
+    public async Task<EvalRunSummary> RunAsync(
+        string? ruleVersion = null,
+        string? notes = null,
+        bool persist = false,
+        string? dataset = null,
+        string? forceRuleVersion = null,
+        CancellationToken ct = default)
     {
-        var activeRuleVersion = string.IsNullOrWhiteSpace(ruleVersion)
-            ? (_config["ACTIVE_RULE_VERSION"] ?? "v1")
-            : ruleVersion.Trim();
+        var datasetName = string.IsNullOrWhiteSpace(dataset) ? "gold_set_20" : dataset.Trim();
+        if (datasetName.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+            datasetName = datasetName[..^5];
+
+        var effectiveForceRule = !string.IsNullOrWhiteSpace(forceRuleVersion) &&
+                                 !string.Equals(forceRuleVersion.Trim(), "auto", StringComparison.OrdinalIgnoreCase)
+            ? forceRuleVersion.Trim()
+            : (!string.IsNullOrWhiteSpace(ruleVersion) &&
+               !string.Equals(ruleVersion.Trim(), "auto", StringComparison.OrdinalIgnoreCase)
+                ? ruleVersion.Trim()
+                : null);
+
+        var runRuleLabel = effectiveForceRule ?? "auto";
 
         var evalsRoot = ResolveEvalsExpectedDir();
-        var indexPath = Path.Combine(evalsRoot, "claims_index.json");
-        var goldPath = Path.Combine(evalsRoot, "gold_set_20.json");
-
-        var indexJson = await File.ReadAllTextAsync(indexPath, ct);
+        var goldPath = Path.Combine(evalsRoot, $"{datasetName}.json");
         var goldJson = await File.ReadAllTextAsync(goldPath, ct);
+        var goldList = JsonSerializer.Deserialize<List<GoldClaimEntry>>(goldJson, JsonOptions) ?? [];
+        var goldEntries = goldList.ToDictionary(g => g.ClaimId, StringComparer.OrdinalIgnoreCase);
 
-        var indexEntries = (JsonSerializer.Deserialize<List<ClaimIndexEntry>>(indexJson, JsonOptions) ?? [])
-            .Take(20)
-            .ToList();
-        var goldEntries = (JsonSerializer.Deserialize<List<GoldClaimEntry>>(goldJson, JsonOptions) ?? [])
-            .ToDictionary(g => g.ClaimId, StringComparer.OrdinalIgnoreCase);
+        List<string> orderedClaimIds;
+        var indexPath = Path.Combine(evalsRoot, "claims_index.json");
+        if (string.Equals(datasetName, "gold_set_20", StringComparison.OrdinalIgnoreCase) && File.Exists(indexPath))
+        {
+            var indexJson = await File.ReadAllTextAsync(indexPath, ct);
+            orderedClaimIds = (JsonSerializer.Deserialize<List<ClaimIndexEntry>>(indexJson, JsonOptions) ?? [])
+                .Take(20)
+                .Select(e => e.ClaimId)
+                .ToList();
+        }
+        else
+        {
+            orderedClaimIds = goldList.Select(g => g.ClaimId).ToList();
+        }
 
         var datasetHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(goldJson))).ToLowerInvariant();
-
-        var claimIds = indexEntries.Select(e => e.ClaimId).ToArray();
-        var rules = await LoadRulesetAsync(activeRuleVersion, ct);
+        var claimIds = orderedClaimIds.ToArray();
+        var allRulesets = await LoadAllRulesetsAsync(ct);
+        RulesetConfig? forcedRules = effectiveForceRule is not null
+            ? allRulesets.FirstOrDefault(r => string.Equals(r.Version, effectiveForceRule, StringComparison.OrdinalIgnoreCase))
+                ?? throw new InvalidOperationException($"Policy ruleset '{effectiveForceRule}' not found in policy_rulesets.")
+            : null;
 
         if (persist && claimIds.Length > 0)
         {
@@ -142,36 +174,50 @@ public sealed class EvalRunnerService
 
             foreach (var claimDbId in claimDbIds)
             {
-                await ReAdjudicateClaimAsync(claimDbId, activeRuleVersion, forceOverride: false, force: false, allowRequeue: false, ct);
+                await ReAdjudicateClaimAsync(claimDbId, effectiveForceRule, forceOverride: false, force: false, allowRequeue: false, ct);
             }
         }
 
-        var actualMap = await LoadActualClaimsAsync(claimIds, rules, ct);
+        var actualMap = await LoadActualClaimsAsync(claimIds, allRulesets, forcedRules, ct);
 
-        var comparisons = new List<EvalClaimComparison>(indexEntries.Count);
+        var comparisons = new List<EvalClaimComparison>(orderedClaimIds.Count);
         var decisionMatches = 0;
         var exactMatches = 0;
         var totalAbsError = 0m;
         var totalFieldsMatched = 0;
         var totalFieldsCount = 0;
 
-        foreach (var entry in indexEntries)
+        foreach (var entryClaimId in orderedClaimIds)
         {
-            if (!goldEntries.TryGetValue(entry.ClaimId, out var gold))
+            if (!goldEntries.TryGetValue(entryClaimId, out var gold))
                 continue;
 
-            var found = actualMap.TryGetValue(entry.ClaimId, out var actual);
+            var found = actualMap.TryGetValue(entryClaimId, out var actual);
             var actualDecision = found ? actual!.Decision : null;
             var actualPayable = found ? actual!.PayableAmount : null;
+            var actualClaimType = found ? actual!.ClaimType : null;
+            var actualRuleVersion = found ? actual!.RuleVersion : null;
 
             var decisionMatch = found &&
                                 string.Equals(gold.Decision, actualDecision, StringComparison.OrdinalIgnoreCase);
             var absError = actualPayable.HasValue
                 ? Math.Abs(gold.PayableAmount - actualPayable.Value)
                 : gold.PayableAmount;
-            var exactMatch = decisionMatch && actualPayable.HasValue && absError == 0m;
+            bool? claimTypeMatch = !string.IsNullOrWhiteSpace(gold.ExpectedClaimType)
+                ? (found && string.Equals(gold.ExpectedClaimType, actualClaimType, StringComparison.OrdinalIgnoreCase))
+                : null;
+            var exactMatch = decisionMatch &&
+                             actualPayable.HasValue &&
+                             absError == 0m &&
+                             (claimTypeMatch ?? true);
 
             var (matched, total) = CompareFields(gold, actual);
+            if (!string.IsNullOrWhiteSpace(gold.ExpectedClaimType))
+            {
+                total++;
+                if (claimTypeMatch == true) matched++;
+            }
+
             totalFieldsMatched += matched;
             totalFieldsCount += total;
 
@@ -180,7 +226,7 @@ public sealed class EvalRunnerService
             totalAbsError += absError;
 
             comparisons.Add(new EvalClaimComparison(
-                ClaimId: entry.ClaimId,
+                ClaimId: entryClaimId,
                 Found: found,
                 ExpectedDecision: gold.Decision,
                 ActualDecision: actualDecision,
@@ -190,7 +236,11 @@ public sealed class EvalRunnerService
                 AbsError: absError,
                 ExactMatch: exactMatch,
                 FieldsMatched: matched,
-                FieldsTotal: total));
+                FieldsTotal: total,
+                ExpectedClaimType: gold.ExpectedClaimType,
+                ActualClaimType: actualClaimType,
+                ClaimTypeMatch: claimTypeMatch,
+                RuleVersion: actualRuleVersion));
         }
 
         var count = comparisons.Count;
@@ -204,6 +254,10 @@ public sealed class EvalRunnerService
         var schemaVersion = "v1";
         var perClaimJson = JsonSerializer.Serialize(comparisons);
 
+        var dbRuleVersion = effectiveForceRule
+            ?? allRulesets.OrderByDescending(r => r.EffectiveFromDate).FirstOrDefault()?.Version
+            ?? (_config["ACTIVE_RULE_VERSION"] ?? "v1");
+
         Guid runId;
         DateTimeOffset createdAt;
         await using (var cmd = _dataSource.CreateCommand("""
@@ -212,11 +266,12 @@ public sealed class EvalRunnerService
                 claim_count, field_f1, payable_mae, exact_match_pct, decision_accuracy,
                 per_claim_results, notes
             )
-            VALUES ($1, 'gold_set_20', $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13)
             RETURNING id, created_at
             """))
         {
-            cmd.Parameters.AddWithValue(activeRuleVersion);
+            cmd.Parameters.AddWithValue(dbRuleVersion);
+            cmd.Parameters.AddWithValue(datasetName);
             cmd.Parameters.AddWithValue(datasetHash);
             cmd.Parameters.AddWithValue(modelName);
             cmd.Parameters.AddWithValue(promptVersion);
@@ -237,8 +292,8 @@ public sealed class EvalRunnerService
 
         return new EvalRunSummary(
             Id: runId,
-            RuleVersion: activeRuleVersion,
-            DatasetName: "gold_set_20",
+            RuleVersion: runRuleLabel,
+            DatasetName: datasetName,
             ModelName: modelName,
             PromptVersion: promptVersion,
             SchemaVersion: schemaVersion,
@@ -297,11 +352,15 @@ public sealed class EvalRunnerService
         bool allowRequeue = true,
         CancellationToken ct = default)
     {
-        var activeRuleVersion = string.IsNullOrWhiteSpace(ruleVersion)
-            ? (_config["ACTIVE_RULE_VERSION"] ?? "v1")
-            : ruleVersion.Trim();
-
-        var rules = await LoadRulesetAsync(activeRuleVersion, ct);
+        var allRulesets = await LoadAllRulesetsAsync(ct);
+        var explicitRuleVersion = !string.IsNullOrWhiteSpace(ruleVersion) &&
+                                  !string.Equals(ruleVersion.Trim(), "auto", StringComparison.OrdinalIgnoreCase)
+            ? ruleVersion.Trim()
+            : null;
+        RulesetConfig? forcedRules = explicitRuleVersion is not null
+            ? allRulesets.FirstOrDefault(r => string.Equals(r.Version, explicitRuleVersion, StringComparison.OrdinalIgnoreCase))
+                ?? throw new InvalidOperationException($"Policy ruleset '{explicitRuleVersion}' not found in policy_rulesets.")
+            : null;
 
         await using var conn = await _dataSource.OpenConnectionAsync(ct);
         await using var tx = await conn.BeginTransactionAsync(ct);
@@ -316,18 +375,19 @@ public sealed class EvalRunnerService
         string[] prevFraudFlags;
         string extractedJson;
         string? policyJson;
-        bool networkHospital;
+        bool? networkHospital;
         string claimType;
         string? fraudEvidenceJson;
         string? overrideReason;
         Guid? reviewedByUserId;
+        string? prevDecisionReason;
 
         await using (var cmd = new NpgsqlCommand("""
             SELECT external_claim_id, status, decision_version, rule_version, decision,
                    billed_amount, payable_amount, fraud_flags,
                    extracted_fields::text, policy_snapshot::text,
                    network_hospital, claim_type, fraud_evidence::text,
-                   override_reason, reviewed_by_user_id
+                   override_reason, reviewed_by_user_id, decision_reason
             FROM claims
             WHERE id = @id
             FOR UPDATE;
@@ -348,12 +408,17 @@ public sealed class EvalRunnerService
             prevFraudFlags = r.IsDBNull(7) ? [] : r.GetFieldValue<string[]>(7);
             extractedJson = r.IsDBNull(8) ? "{}" : r.GetString(8);
             policyJson = r.IsDBNull(9) ? null : r.GetString(9);
-            networkHospital = !r.IsDBNull(10) && r.GetBoolean(10);
+            networkHospital = r.IsDBNull(10) ? null : r.GetBoolean(10);
             claimType = r.IsDBNull(11) ? "inpatient" : r.GetString(11);
             fraudEvidenceJson = r.IsDBNull(12) ? null : r.GetString(12);
             overrideReason = r.IsDBNull(13) ? null : r.GetString(13);
             reviewedByUserId = r.IsDBNull(14) ? null : r.GetGuid(14);
+            prevDecisionReason = r.IsDBNull(15) ? null : r.GetString(15);
         }
+
+        var admissionDateForRouting = ExtractAdmissionDate(extractedJson);
+        var rules = forcedRules ?? RulesetConfig.ResolveForAdmissionDate(allRulesets, admissionDateForRouting);
+        var activeRuleVersion = rules.Version;
 
         Guid? latestCreatedBy = null;
         await using (var cmd = new NpgsqlCommand("""
@@ -530,7 +595,9 @@ public sealed class EvalRunnerService
             !string.Equals(prevDecision, adjResult.Decision, StringComparison.OrdinalIgnoreCase) ||
             prevPayable != adjResult.PayableAmount ||
             !prevFraudNorm.SequenceEqual(newFraudFlags, StringComparer.OrdinalIgnoreCase) ||
-            !string.Equals(prevRuleVersion, activeRuleVersion, StringComparison.OrdinalIgnoreCase);
+            !string.Equals(prevRuleVersion, activeRuleVersion, StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(claimType, adjResult.ClaimType, StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(prevDecisionReason, adjResult.Reason, StringComparison.Ordinal);
 
         if (!changed && !forceOverride)
         {
@@ -564,6 +631,8 @@ public sealed class EvalRunnerService
                 fraud_flags = @fraudFlags,
                 fraud_evidence = @fraudEvidence::jsonb,
                 rule_version = @ruleVersion,
+                claim_type = @claimType,
+                decision_reason = @decisionReason,
                 decision_version = @version,
                 override_reason = NULL,
                 reviewed_by_user_id = NULL,
@@ -580,6 +649,8 @@ public sealed class EvalRunnerService
             cmd.Parameters.AddWithValue("fraudFlags", newFraudFlags);
             cmd.Parameters.AddWithValue("fraudEvidence", newFraudEvidenceJson);
             cmd.Parameters.AddWithValue("ruleVersion", activeRuleVersion);
+            cmd.Parameters.AddWithValue("claimType", adjResult.ClaimType);
+            cmd.Parameters.AddWithValue("decisionReason", adjResult.Reason);
             cmd.Parameters.AddWithValue("version", nextVersion);
             await cmd.ExecuteNonQueryAsync(ct);
         }
@@ -660,11 +731,13 @@ public sealed class EvalRunnerService
         await using (var cmd = new NpgsqlCommand("""
             INSERT INTO claim_adjudications (
                 claim_id, decision_version, rule_version, decision,
-                billed_amount, deducted_amount, payable_amount, line_items_json
+                billed_amount, deducted_amount, payable_amount, line_items_json,
+                claim_type, decision_reason
             )
             VALUES (
                 @id, @version, @ruleVersion, @decision,
-                @billed, @deducted, @payable, @lineItemsJson::jsonb
+                @billed, @deducted, @payable, @lineItemsJson::jsonb,
+                @claimType, @decisionReason
             );
             """, conn, tx))
         {
@@ -676,6 +749,8 @@ public sealed class EvalRunnerService
             cmd.Parameters.AddWithValue("deducted", adjResult.DeductedAmount);
             cmd.Parameters.AddWithValue("payable", adjResult.PayableAmount);
             cmd.Parameters.AddWithValue("lineItemsJson", lineItemsJson);
+            cmd.Parameters.AddWithValue("claimType", adjResult.ClaimType);
+            cmd.Parameters.AddWithValue("decisionReason", adjResult.Reason);
             await cmd.ExecuteNonQueryAsync(ct);
         }
 
@@ -741,7 +816,7 @@ public sealed class EvalRunnerService
         Guid claimId,
         string extractedJson,
         string? policyJson,
-        bool networkHospital,
+        bool? networkHospital,
         string claimType,
         string? fraudEvidenceJson,
         RulesetConfig rules)
@@ -819,27 +894,60 @@ public sealed class EvalRunnerService
             LengthOfStayDays: extraction.LengthOfStayDays,
             FraudFlags: fraudResult.Flags,
             FraudReasons: fraudResult.Reasons,
-            ClaimId: claimId.ToString()), rules);
+            ClaimId: claimId.ToString(),
+            HospitalName: extraction.HospitalName,
+            DischargeSummaryTexts: PostgresAdjudicationEngine.ExtractPageTexts(extraction)), rules);
 
         return (fraudResult, adjResult);
     }
 
-    private async Task<RulesetConfig> LoadRulesetAsync(string ruleVersion, CancellationToken ct)
+    private async Task<List<RulesetConfig>> LoadAllRulesetsAsync(CancellationToken ct)
     {
+        var rulesets = new List<RulesetConfig>();
         await using var cmd = _dataSource.CreateCommand("""
             SELECT rules_json::text
             FROM policy_rulesets
-            WHERE version = $1
+            ORDER BY effective_from ASC, version ASC
             """);
-        cmd.Parameters.AddWithValue(ruleVersion);
-        var json = await cmd.ExecuteScalarAsync(ct) as string
-            ?? throw new InvalidOperationException($"Policy ruleset '{ruleVersion}' not found in policy_rulesets.");
-        return RulesetConfig.FromJson(json);
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+        {
+            if (!reader.IsDBNull(0))
+                rulesets.Add(RulesetConfig.FromJson(reader.GetString(0)));
+        }
+
+        if (rulesets.Count == 0)
+            throw new InvalidOperationException("No policy rulesets found in policy_rulesets.");
+
+        return rulesets;
+    }
+
+    private static DateOnly? ExtractAdmissionDate(string extractedJson)
+    {
+        if (string.IsNullOrWhiteSpace(extractedJson))
+            return null;
+
+        try
+        {
+            using var doc = JsonDocument.Parse(extractedJson);
+            if (doc.RootElement.ValueKind == JsonValueKind.Object &&
+                doc.RootElement.TryGetProperty("admission_date", out var ad) &&
+                ad.ValueKind == JsonValueKind.String)
+            {
+                return PostgresFraudDetectionService.ParseDate(ad.GetString());
+            }
+        }
+        catch (JsonException)
+        {
+        }
+
+        return null;
     }
 
     private async Task<Dictionary<string, ActualClaimRow>> LoadActualClaimsAsync(
         string[] claimIds,
-        RulesetConfig rules,
+        IReadOnlyList<RulesetConfig> allRulesets,
+        RulesetConfig? forcedRules,
         CancellationToken ct)
     {
         var map = new Dictionary<string, ActualClaimRow>(StringComparer.OrdinalIgnoreCase);
@@ -849,7 +957,7 @@ public sealed class EvalRunnerService
         await using var cmd = _dataSource.CreateCommand("""
             SELECT id, external_claim_id, decision, payable_amount, billed_amount,
                    extracted_fields::text, policy_snapshot::text, network_hospital, claim_type,
-                   fraud_evidence::text
+                   fraud_evidence::text, rule_version
             FROM claims
             WHERE external_claim_id = ANY($1)
             """);
@@ -865,9 +973,10 @@ public sealed class EvalRunnerService
             var billed = reader.IsDBNull(4) ? (decimal?)null : reader.GetDecimal(4);
             var extractedJson = reader.IsDBNull(5) ? "{}" : reader.GetString(5);
             var policyJson = reader.IsDBNull(6) ? null : reader.GetString(6);
-            var networkHospital = !reader.IsDBNull(7) && reader.GetBoolean(7);
+            bool? networkHospital = reader.IsDBNull(7) ? null : reader.GetBoolean(7);
             var claimType = reader.IsDBNull(8) ? "inpatient" : reader.GetString(8);
             var fraudEvidenceJson = reader.IsDBNull(9) ? null : reader.GetString(9);
+            var ruleVersion = reader.IsDBNull(10) ? null : reader.GetString(10);
 
             string? patientName = null, admissionDate = null, dischargeDate = null, diagnosis = null;
             using (var doc = JsonDocument.Parse(extractedJson))
@@ -883,6 +992,11 @@ public sealed class EvalRunnerService
                     diagnosis = dx.GetString();
             }
 
+            var rules = forcedRules ?? RulesetConfig.ResolveForAdmissionDate(
+                allRulesets,
+                PostgresFraudDetectionService.ParseDate(admissionDate));
+            ruleVersion = rules.Version;
+
             // Re-run fraud detection & deterministic adjudication in-memory from stored extraction + policy snapshot.
             // Never mutates claims, claim_adjudications, claim_line_items, or soap_sync_records.
             var evalOutcome = EvaluateInMemory(claimId, extractedJson, policyJson, networkHospital, claimType, fraudEvidenceJson, rules);
@@ -891,9 +1005,10 @@ public sealed class EvalRunnerService
                 decision = evalOutcome.Value.Adjudication.Decision;
                 payable = evalOutcome.Value.Adjudication.PayableAmount;
                 billed = evalOutcome.Value.Adjudication.BilledAmount;
+                claimType = evalOutcome.Value.Adjudication.ClaimType;
             }
 
-            map[externalId] = new ActualClaimRow(decision, payable, billed, patientName, admissionDate, dischargeDate, diagnosis);
+            map[externalId] = new ActualClaimRow(decision, payable, billed, patientName, admissionDate, dischargeDate, diagnosis, claimType, ruleVersion);
         }
 
         return map;
@@ -1005,5 +1120,7 @@ public sealed class EvalRunnerService
         string? PatientName,
         string? AdmissionDate,
         string? DischargeDate,
-        string? Diagnosis);
+        string? Diagnosis,
+        string? ClaimType = null,
+        string? RuleVersion = null);
 }

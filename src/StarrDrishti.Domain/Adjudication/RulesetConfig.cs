@@ -9,7 +9,35 @@ public sealed record RulesetConfig
     public string Version { get; init; } = "v1";
 
     [JsonPropertyName("effectiveFrom")]
-    public string EffectiveFrom { get; init; } = "2024-01-01";
+    public string EffectiveFrom { get; init; } = "2020-01-01";
+
+    [JsonPropertyName("effective_from")]
+    public string? EffectiveFromSnake { get; init; }
+
+    [JsonIgnore]
+    public DateOnly EffectiveFromDate
+    {
+        get
+        {
+            var raw = !string.IsNullOrWhiteSpace(EffectiveFromSnake) ? EffectiveFromSnake : EffectiveFrom;
+            return DateOnly.TryParse(raw, out var d) ? d : new DateOnly(2020, 1, 1);
+        }
+    }
+
+    [JsonPropertyName("daycare_enabled")]
+    public bool DaycareEnabled { get; init; } = false;
+
+    [JsonPropertyName("daycare_procedures")]
+    public List<string> DaycareProcedures { get; init; } = [];
+
+    [JsonPropertyName("non_network_copay_pct")]
+    public decimal NonNetworkCopayPct { get; init; } = 0m;
+
+    [JsonPropertyName("max_total_copay_pct")]
+    public decimal MaxTotalCopayPct { get; init; } = 1.0m;
+
+    [JsonPropertyName("network_hospitals")]
+    public List<string> NetworkHospitals { get; init; } = [];
 
     [JsonPropertyName("rounding")]
     public RoundingConfig Rounding { get; init; } = new();
@@ -93,6 +121,33 @@ public sealed record RulesetConfig
             return fallback;
 
         return new ClaimTypeConfig();
+    }
+
+    public static RulesetConfig ResolveForAdmissionDate(
+        IEnumerable<RulesetConfig> rulesets,
+        DateOnly? admissionDate)
+    {
+        var ordered = rulesets
+            .OrderBy(r => r.EffectiveFromDate)
+            .ThenBy(r => r.Version, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        if (ordered.Count == 0)
+            throw new InvalidOperationException("No policy rulesets available.");
+
+        if (!admissionDate.HasValue)
+            return ordered.FirstOrDefault(r => string.Equals(r.Version, "v1", StringComparison.OrdinalIgnoreCase))
+                ?? ordered[0];
+
+        var match = ordered
+            .Where(r => r.EffectiveFromDate <= admissionDate.Value)
+            .OrderByDescending(r => r.EffectiveFromDate)
+            .ThenByDescending(r => r.Version, StringComparer.OrdinalIgnoreCase)
+            .FirstOrDefault();
+
+        return match
+            ?? ordered.FirstOrDefault(r => string.Equals(r.Version, "v1", StringComparison.OrdinalIgnoreCase))
+            ?? ordered[0];
     }
 }
 

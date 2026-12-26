@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.RegularExpressions;
 
 namespace StarrDrishti.Domain.Adjudication;
 
@@ -22,12 +23,14 @@ public sealed record AdjudicationInput(
     string? Diagnosis,
     IReadOnlyList<AdjudicationLineItemInput> LineItems,
     string ClaimType = "inpatient",
-    bool Network = true,
+    bool? Network = true,
     string? RoomCategory = null,
     int? LengthOfStayDays = null,
     IReadOnlyList<string>? FraudFlags = null,
     IReadOnlyList<string>? FraudReasons = null,
-    string? ClaimId = null);
+    string? ClaimId = null,
+    string? HospitalName = null,
+    IReadOnlyList<string>? DischargeSummaryTexts = null);
 
 public sealed record AdjudicationLineItemResult(
     string Description,
@@ -55,10 +58,13 @@ public sealed record AdjudicationResult(
     decimal? RoomCapPerDay,
     decimal? IcuCapPerDay,
     decimal? ProportionateFactor,
-    decimal CoPayPercentApplied);
+    decimal CoPayPercentApplied,
+    string ClaimType = "inpatient",
+    bool? EffectiveNetwork = true);
 
 public sealed class DeterministicAdjudicationEngine
 {
+    private static readonly Regex DaycareRegex = new(@"\bday[\s-]?care\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
     private static readonly string[] NonPayableKeywords =
     [
         "admission kit",
@@ -89,7 +95,18 @@ public sealed class DeterministicAdjudicationEngine
     public AdjudicationResult Adjudicate(AdjudicationInput input, RulesetConfig rules)
     {
         var plan = rules.GetPlan(input.Plan);
-        var claimType = rules.GetClaimType(input.ClaimType);
+        var resolvedClaimType = ResolveClaimType(input, rules);
+        var effectiveNetwork = ResolveEffectiveNetwork(input, rules);
+        var unknownNetworkUnderM7 = rules.NonNetworkCopayPct > 0m && !effectiveNetwork.HasValue;
+        var isM7Ruleset = rules.DaycareEnabled || rules.NonNetworkCopayPct > 0m;
+
+        var effectiveInput = input with
+        {
+            ClaimType = resolvedClaimType,
+            Network = effectiveNetwork ?? true
+        };
+
+        var claimType = rules.GetClaimType(resolvedClaimType);
         var roundingMode = ParseRoundingMode(rules.Rounding.Mode);
         var roundingDecimals = rules.Rounding.Decimals;
         decimal Round(decimal value) => Math.Round(value, roundingDecimals, roundingMode);
@@ -99,6 +116,16 @@ public sealed class DeterministicAdjudicationEngine
         var clauses = new SortedSet<string>(StringComparer.Ordinal);
         var reasons = new List<string>();
         var nonMinorClauseApplied = false;
+
+        if (isM7Ruleset)
+        {
+            reasons.Add($"Claim type: {resolvedClaimType}");
+        }
+
+        if (unknownNetworkUnderM7)
+        {
+            reasons.Add("Hospital network status is unknown and requires officer confirmation");
+        }
 
         foreach (var fr in fraudReasons)
         {
@@ -181,7 +208,7 @@ public sealed class DeterministicAdjudicationEngine
                     Confidence: w.Input.Confidence);
             }).ToList();
 
-            var rejectDecision = fraudFlags.Count > 0 ? "query" : "reject";
+            var rejectDecision = (fraudFlags.Count > 0 || unknownNetworkUnderM7) ? "query" : "reject";
             return new AdjudicationResult(
                 RuleVersion: rules.Version,
                 Decision: rejectDecision,
@@ -194,7 +221,9 @@ public sealed class DeterministicAdjudicationEngine
                 RoomCapPerDay: plan.RoomPerDayCap.ComputeDailyCap(input.SumInsured),
                 IcuCapPerDay: plan.IcuPerDayCap.ComputeDailyCap(input.SumInsured),
                 ProportionateFactor: null,
-                CoPayPercentApplied: 0m);
+                CoPayPercentApplied: 0m,
+                ClaimType: resolvedClaimType,
+                EffectiveNetwork: effectiveNetwork);
         }
 
         // Initialize payable to billed for non-duplicate items
@@ -232,7 +261,10 @@ public sealed class DeterministicAdjudicationEngine
         decimal subtotalAfterProportionate = 0m;
         var appliedProportionate = false;
 
-        if (claimType.ApplyRoomCap)
+        var applyRoomCap = claimType.ApplyRoomCap &&
+                           !string.Equals(resolvedClaimType, "daycare", StringComparison.OrdinalIgnoreCase);
+
+        if (applyRoomCap)
         {
             var isIcuStay = !string.IsNullOrWhiteSpace(input.RoomCategory) &&
                             input.RoomCategory.Contains("icu", StringComparison.OrdinalIgnoreCase);
@@ -318,6 +350,11 @@ public sealed class DeterministicAdjudicationEngine
             }
         }
 
+        else if (isM7Ruleset && string.Equals(resolvedClaimType, "daycare", StringComparison.OrdinalIgnoreCase))
+        {
+            reasons.Add("Day-care claim: Clause 4.2 room-rent cap and proportionate deduction skipped");
+        }
+
         if (!appliedProportionate)
         {
             subtotalAfterProportionate = workingItems.Where(w => !w.IsDuplicate).Sum(w => w.Payable);
@@ -361,19 +398,34 @@ public sealed class DeterministicAdjudicationEngine
             nonMinorClauseApplied = true;
         }
 
-        // (d) Clause 6.1 declarative coPayRules[] (applied AFTER sub-limits)
-        var matchedCoPayPercent = 0m;
+        // (d) Clause 6.1 declarative coPayRules[] + M7 non-network co-pay (applied AFTER sub-limits)
+        var ageCoPayPercent = 0m;
         foreach (var rule in rules.CoPayRules)
         {
-            if (MatchesCoPayRule(rule, input))
+            if (MatchesCoPayRule(rule, effectiveInput))
             {
-                matchedCoPayPercent += rule.Percent;
+                ageCoPayPercent += rule.Percent;
                 clauses.Add(rule.Clause);
                 nonMinorClauseApplied = true;
             }
         }
 
-        matchedCoPayPercent = Math.Clamp(matchedCoPayPercent, 0m, 100m);
+        var nonNetworkCoPayPercent = 0m;
+        if (rules.NonNetworkCopayPct > 0m && effectiveNetwork == false)
+        {
+            nonNetworkCoPayPercent = rules.NonNetworkCopayPct <= 1m
+                ? rules.NonNetworkCopayPct * 100m
+                : rules.NonNetworkCopayPct;
+            clauses.Add(plan.Clauses.CoPay);
+            nonMinorClauseApplied = true;
+        }
+
+        var rawTotalCoPayPercent = ageCoPayPercent + nonNetworkCoPayPercent;
+        var maxCoPayPercent = rules.MaxTotalCopayPct <= 1m
+            ? rules.MaxTotalCopayPct * 100m
+            : rules.MaxTotalCopayPct;
+        var matchedCoPayPercent = Math.Clamp(rawTotalCoPayPercent, 0m, Math.Clamp(maxCoPayPercent, 0m, 100m));
+
         if (matchedCoPayPercent > 0m)
         {
             var multiplier = (100m - matchedCoPayPercent) / 100m;
@@ -381,12 +433,26 @@ public sealed class DeterministicAdjudicationEngine
             {
                 var before = w.Payable;
                 w.Payable = before * multiplier;
-                w.RuleCode ??= "CO_PAY_6_1";
+                w.RuleCode ??= nonNetworkCoPayPercent > 0m && ageCoPayPercent == 0m
+                    ? "NON_NETWORK_COPAY"
+                    : "CO_PAY_6_1";
                 w.Steps.Add($"CO_PAY_6_1:{matchedCoPayPercent:0.##}%:{before:0.##}->{w.Payable:0.##}");
             }
 
             currentPayable *= multiplier;
-            reasons.Add($"Co-pay {matchedCoPayPercent:0.##}% (clause {plan.Clauses.CoPay})");
+            if (nonNetworkCoPayPercent > 0m)
+            {
+                var capNote = rawTotalCoPayPercent > matchedCoPayPercent
+                    ? $", capped at {matchedCoPayPercent:0.##}%"
+                    : string.Empty;
+                reasons.Add(ageCoPayPercent > 0m
+                    ? $"Co-pay {ageCoPayPercent:0.##}% age + {nonNetworkCoPayPercent:0.##}% non-network = {rawTotalCoPayPercent:0.##}%{capNote} (clause {plan.Clauses.CoPay})"
+                    : $"Non-network co-pay {matchedCoPayPercent:0.##}% (clause {plan.Clauses.CoPay})");
+            }
+            else
+            {
+                reasons.Add($"Co-pay {matchedCoPayPercent:0.##}% (clause {plan.Clauses.CoPay})");
+            }
         }
 
         // Cap final payable at policy sum_insured
@@ -431,7 +497,7 @@ public sealed class DeterministicAdjudicationEngine
 
         // Decision precedence: query > reject > approve > partial
         string decision;
-        if (fraudFlags.Count > 0)
+        if (fraudFlags.Count > 0 || unknownNetworkUnderM7)
         {
             decision = "query";
         }
@@ -463,7 +529,65 @@ public sealed class DeterministicAdjudicationEngine
             RoomCapPerDay: roomCapPerDay,
             IcuCapPerDay: icuCapPerDay,
             ProportionateFactor: proportionateFactor,
-            CoPayPercentApplied: matchedCoPayPercent);
+            CoPayPercentApplied: matchedCoPayPercent,
+            ClaimType: resolvedClaimType,
+            EffectiveNetwork: effectiveNetwork);
+    }
+
+    private static string ResolveClaimType(AdjudicationInput input, RulesetConfig rules)
+    {
+        if (!rules.DaycareEnabled)
+            return "inpatient";
+
+        if (input.AdmissionDate.HasValue && input.DischargeDate.HasValue &&
+            input.AdmissionDate.Value == input.DischargeDate.Value)
+        {
+            return "daycare";
+        }
+
+        if (input.DischargeSummaryTexts is not null)
+        {
+            foreach (var text in input.DischargeSummaryTexts)
+            {
+                if (!string.IsNullOrWhiteSpace(text) && DaycareRegex.IsMatch(text))
+                    return "daycare";
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(input.RoomCategory) && DaycareRegex.IsMatch(input.RoomCategory))
+            return "daycare";
+
+        if (!string.IsNullOrWhiteSpace(input.Diagnosis) && DaycareRegex.IsMatch(input.Diagnosis))
+            return "daycare";
+
+        foreach (var item in input.LineItems)
+        {
+            if (!string.IsNullOrWhiteSpace(item.Description) && DaycareRegex.IsMatch(item.Description))
+                return "daycare";
+        }
+
+        return "inpatient";
+    }
+
+    private static bool? ResolveEffectiveNetwork(AdjudicationInput input, RulesetConfig rules)
+    {
+        if (rules.NonNetworkCopayPct <= 0m)
+            return input.Network ?? true;
+
+        if (input.Network.HasValue)
+            return input.Network.Value;
+
+        var normalizedHospital = NormalizeText(input.HospitalName);
+        if (!string.IsNullOrEmpty(normalizedHospital) && rules.NetworkHospitals.Count > 0)
+        {
+            foreach (var h in rules.NetworkHospitals)
+            {
+                if (string.Equals(NormalizeText(h), normalizedHospital, StringComparison.Ordinal))
+                    return true;
+            }
+        }
+
+        return null;
     }
 
     private static bool MatchesCoPayRule(CoPayRuleConfig rule, AdjudicationInput input)
