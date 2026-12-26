@@ -9,12 +9,17 @@ using StarrDrishti.Application.Interfaces;
 
 namespace StarrDrishti.Infrastructure.Ai;
 
+public sealed class GeminiRateLimitException(TimeSpan retryAfter, string message) : Exception(message)
+{
+    public TimeSpan RetryAfter { get; } = retryAfter;
+}
+
 public sealed class GeminiOptions
 {
     public string ApiKey { get; set; } = Environment.GetEnvironmentVariable("GEMINI_API_KEY") ?? string.Empty;
     public string PrimaryModel { get; set; } = Environment.GetEnvironmentVariable("GEMINI_PRIMARY_MODEL") ?? "gemini-3.5-flash-lite";
     public string FallbackModel { get; set; } = Environment.GetEnvironmentVariable("GEMINI_FALLBACK_MODEL") ?? "gemini-3.1-flash-lite";
-    public int RpmLimit { get; set; } = int.TryParse(Environment.GetEnvironmentVariable("GEMINI_RPM_LIMIT"), out var rpm) && rpm > 0 ? rpm : 15;
+    public int RpmLimit { get; set; } = int.TryParse(Environment.GetEnvironmentVariable("GEMINI_RPM_LIMIT"), out var rpm) && rpm > 0 ? Math.Min(10, rpm) : 10;
     public string PromptVersion { get; set; } = "v1.0.0";
     public long MaxSingleCallBytes { get; set; } = 15L * 1024 * 1024;
     public string BaseUrl { get; set; } = "https://generativelanguage.googleapis.com/v1beta";
@@ -107,7 +112,7 @@ public sealed class GeminiDocumentIntelligenceProvider : IDocumentIntelligencePr
 
         if (totalBytes <= _options.MaxSingleCallBytes || documents.Count == 1)
         {
-            result = await ExtractChunkWithFallbackAsync(claimId, documents, ct);
+            result = await ExtractChunkWithFallbackAsync(claimId, documents, cacheKey, ct);
         }
         else
         {
@@ -116,23 +121,24 @@ public sealed class GeminiDocumentIntelligenceProvider : IDocumentIntelligencePr
                 claimId, totalBytes / (1024.0 * 1024.0));
 
             var (chunk1, chunk2) = SplitIntoTwoChunks(documents);
-            var res1 = await ExtractChunkWithFallbackAsync(claimId, chunk1, ct);
-            var res2 = await ExtractChunkWithFallbackAsync(claimId, chunk2, ct);
+            var res1 = await ExtractChunkWithFallbackAsync(claimId, chunk1, null, ct);
+            var res2 = await ExtractChunkWithFallbackAsync(claimId, chunk2, null, ct);
             result = MergeResults(res1, res2);
+            await SaveCacheAsync(cacheKey, result.ModelName ?? _options.PrimaryModel, _options.PromptVersion, JsonSerializer.Serialize(result, JsonOptions), result.TokensIn, result.TokensOut, ct);
         }
 
-        await SaveCacheAsync(cacheKey, result.ModelName ?? _options.PrimaryModel, _options.PromptVersion, result, ct);
         return result;
     }
 
     private async Task<ClaimExtractionResult> ExtractChunkWithFallbackAsync(
         Guid claimId,
         IReadOnlyList<ClaimDocumentInput> chunk,
+        string? rawCacheKey,
         CancellationToken ct)
     {
         try
         {
-            return await CallGeminiAsync(claimId, chunk, _options.PrimaryModel, ct);
+            return await CallGeminiAsync(claimId, chunk, _options.PrimaryModel, rawCacheKey, ct);
         }
         catch (GeminiTransientException ex)
         {
@@ -141,7 +147,16 @@ public sealed class GeminiDocumentIntelligenceProvider : IDocumentIntelligencePr
                 "Primary Gemini model {Primary} returned {StatusCode} for claim {ClaimId}; falling back to {Fallback}.",
                 _options.PrimaryModel, (int?)ex.StatusCode, claimId, _options.FallbackModel);
 
-            return await CallGeminiAsync(claimId, chunk, _options.FallbackModel, ct);
+            try
+            {
+                return await CallGeminiAsync(claimId, chunk, _options.FallbackModel, rawCacheKey, ct);
+            }
+            catch (GeminiTransientException fallbackEx) when (fallbackEx.StatusCode == HttpStatusCode.TooManyRequests)
+            {
+                throw new GeminiRateLimitException(
+                    fallbackEx.RetryAfter ?? TimeSpan.FromSeconds(45),
+                    $"Both {_options.PrimaryModel} and {_options.FallbackModel} returned rate limits for claim {claimId}: {fallbackEx.Message}");
+            }
         }
     }
 
@@ -149,6 +164,7 @@ public sealed class GeminiDocumentIntelligenceProvider : IDocumentIntelligencePr
         Guid claimId,
         IReadOnlyList<ClaimDocumentInput> documents,
         string model,
+        string? rawCacheKey,
         CancellationToken ct)
     {
         await _rateLimiter.WaitAsync(ct);
@@ -198,8 +214,10 @@ public sealed class GeminiDocumentIntelligenceProvider : IDocumentIntelligencePr
 
         if (response.StatusCode == HttpStatusCode.TooManyRequests || (int)response.StatusCode >= 500)
         {
+            var retryAfter = ParseRetryAfter(response, responseBody);
             throw new GeminiTransientException(
                 response.StatusCode,
+                retryAfter,
                 $"Gemini API {model} failed with {(int)response.StatusCode}: {Truncate(responseBody, 400)}");
         }
 
@@ -226,6 +244,12 @@ public sealed class GeminiDocumentIntelligenceProvider : IDocumentIntelligencePr
             .GetString() ?? "{}";
 
         var cleaned = StripMarkdownFences(text);
+
+        if (rawCacheKey is not null)
+        {
+            await SaveCacheAsync(rawCacheKey, model, _options.PromptVersion, cleaned, tokensIn, tokensOut, ct);
+        }
+
         var parsed = JsonSerializer.Deserialize<ClaimExtractionResult>(cleaned, JsonOptions)
             ?? throw new InvalidOperationException($"Gemini returned null/unparseable extraction JSON for claim {claimId}.");
 
@@ -278,10 +302,11 @@ public sealed class GeminiDocumentIntelligenceProvider : IDocumentIntelligencePr
         string cacheKey,
         string modelName,
         string promptVersion,
-        ClaimExtractionResult result,
+        string rawJson,
+        int tokensIn,
+        int tokensOut,
         CancellationToken ct)
     {
-        var json = JsonSerializer.Serialize(result, JsonOptions);
         await using var cmd = _dataSource.CreateCommand("""
             INSERT INTO llm_cache (content_hash, model_name, prompt_version, response_json, tokens_in, tokens_out, hit_count)
             VALUES ($1, $2, $3, $4::jsonb, $5, $6, 0)
@@ -290,9 +315,9 @@ public sealed class GeminiDocumentIntelligenceProvider : IDocumentIntelligencePr
         cmd.Parameters.AddWithValue(cacheKey);
         cmd.Parameters.AddWithValue(modelName);
         cmd.Parameters.AddWithValue(promptVersion);
-        cmd.Parameters.AddWithValue(json);
-        cmd.Parameters.AddWithValue(result.TokensIn);
-        cmd.Parameters.AddWithValue(result.TokensOut);
+        cmd.Parameters.AddWithValue(rawJson);
+        cmd.Parameters.AddWithValue(tokensIn);
+        cmd.Parameters.AddWithValue(tokensOut);
         await cmd.ExecuteNonQueryAsync(ct);
     }
 
@@ -386,59 +411,77 @@ public sealed class GeminiDocumentIntelligenceProvider : IDocumentIntelligencePr
     private static string Truncate(string value, int maxLen) =>
         value.Length <= maxLen ? value : value[..maxLen];
 
-    private sealed class GeminiTransientException(HttpStatusCode statusCode, string message) : Exception(message)
+    private static TimeSpan? ParseRetryAfter(HttpResponseMessage response, string responseBody)
+    {
+        if (response.Headers.RetryAfter?.Delta is { } delta && delta > TimeSpan.Zero)
+            return delta;
+        if (response.Headers.RetryAfter?.Date is { } date)
+        {
+            var diff = date - DateTimeOffset.UtcNow;
+            if (diff > TimeSpan.Zero) return diff;
+        }
+
+        try
+        {
+            using var doc = JsonDocument.Parse(responseBody);
+            if (doc.RootElement.TryGetProperty("error", out var error) &&
+                error.TryGetProperty("details", out var details) &&
+                details.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var detail in details.EnumerateArray())
+                {
+                    if (detail.TryGetProperty("retryDelay", out var delayEl) &&
+                        delayEl.GetString() is { } delayStr &&
+                        delayStr.EndsWith('s') &&
+                        double.TryParse(delayStr.TrimEnd('s'), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var seconds) &&
+                        seconds > 0)
+                    {
+                        return TimeSpan.FromSeconds(seconds);
+                    }
+                }
+            }
+        }
+        catch (JsonException)
+        {
+            // Ignore unparseable error bodies and fall back to default.
+        }
+
+        return null;
+    }
+
+    private sealed class GeminiTransientException(HttpStatusCode statusCode, TimeSpan? retryAfter, string message) : Exception(message)
     {
         public HttpStatusCode StatusCode { get; } = statusCode;
+        public TimeSpan? RetryAfter { get; } = retryAfter;
     }
 
     private sealed class TokenBucketRateLimiter
     {
-        private readonly double _capacity;
-        private readonly double _refillPerSecond;
+        private readonly TimeSpan _minInterval;
         private readonly SemaphoreSlim _mutex = new(1, 1);
-        private double _tokens;
-        private DateTimeOffset _lastRefill;
+        private DateTimeOffset _lastCallUtc = DateTimeOffset.MinValue;
 
         public TokenBucketRateLimiter(int rpmLimit)
         {
-            var effective = Math.Max(1, rpmLimit);
-            _capacity = effective;
-            _tokens = effective;
-            _refillPerSecond = effective / 60.0;
-            _lastRefill = DateTimeOffset.UtcNow;
+            var effective = Math.Clamp(rpmLimit, 1, 10);
+            _minInterval = TimeSpan.FromSeconds(Math.Max(6.0, 60.0 / effective));
         }
 
         public async Task WaitAsync(CancellationToken ct)
         {
-            while (true)
+            await _mutex.WaitAsync(ct);
+            try
             {
-                TimeSpan delay;
-                await _mutex.WaitAsync(ct);
-                try
+                var elapsed = DateTimeOffset.UtcNow - _lastCallUtc;
+                if (elapsed < _minInterval)
                 {
-                    var now = DateTimeOffset.UtcNow;
-                    var elapsed = (now - _lastRefill).TotalSeconds;
-                    if (elapsed > 0)
-                    {
-                        _tokens = Math.Min(_capacity, _tokens + elapsed * _refillPerSecond);
-                        _lastRefill = now;
-                    }
-
-                    if (_tokens >= 1.0)
-                    {
-                        _tokens -= 1.0;
-                        return;
-                    }
-
-                    var waitSeconds = (1.0 - _tokens) / _refillPerSecond;
-                    delay = TimeSpan.FromSeconds(Math.Max(0.05, waitSeconds));
+                    await Task.Delay(_minInterval - elapsed, ct);
                 }
-                finally
-                {
-                    _mutex.Release();
-                }
-
-                await Task.Delay(delay, ct);
+                _lastCallUtc = DateTimeOffset.UtcNow;
+            }
+            finally
+            {
+                _mutex.Release();
             }
         }
     }

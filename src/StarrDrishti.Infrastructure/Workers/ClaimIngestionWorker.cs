@@ -7,6 +7,7 @@ using Npgsql;
 using StarrDrishti.Application.Interfaces;
 using StarrDrishti.Domain.Adjudication;
 using StarrDrishti.Domain.Fraud;
+using StarrDrishti.Infrastructure.Ai;
 using StarrDrishti.Infrastructure.Storage;
 
 namespace StarrDrishti.Infrastructure.Workers;
@@ -90,6 +91,10 @@ public sealed class ClaimIngestionWorker : BackgroundService
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
                 break;
+            }
+            catch (GeminiRateLimitException ex) when (lease is not null)
+            {
+                await RequeueForRateLimitAsync(lease, ex, stoppingToken);
             }
             catch (Exception ex)
             {
@@ -446,6 +451,31 @@ public sealed class ClaimIngestionWorker : BackgroundService
         cmd.Parameters.AddWithValue(lease.ClaimId);
         cmd.Parameters.AddWithValue(lease.LeaseToken);
         cmd.Parameters.AddWithValue(timingsJson);
+        await cmd.ExecuteNonQueryAsync(ct);
+    }
+
+    private async Task RequeueForRateLimitAsync(ClaimLease lease, GeminiRateLimitException ex, CancellationToken ct)
+    {
+        var delaySeconds = Math.Max(1, (int)Math.Ceiling(ex.RetryAfter.TotalSeconds));
+        _logger.LogWarning(ex, "Claim {ClaimId} hit Gemini rate limit; requeueing in {DelaySeconds}s without incrementing attempt_count.",
+            lease.ClaimId, delaySeconds);
+
+        await using var cmd = _dataSource.CreateCommand("""
+            UPDATE claims
+            SET status = 'queued',
+                next_attempt_at = now() + $3::interval,
+                attempt_count = GREATEST(0, attempt_count - 1),
+                locked_by = NULL,
+                locked_until = NULL,
+                lease_token = NULL,
+                last_error_category = 'rate_limit',
+                error_message = $4
+            WHERE id = $1 AND lease_token = $2
+            """);
+        cmd.Parameters.AddWithValue(lease.ClaimId);
+        cmd.Parameters.AddWithValue(lease.LeaseToken);
+        cmd.Parameters.AddWithValue($"{delaySeconds} seconds");
+        cmd.Parameters.AddWithValue(ex.Message);
         await cmd.ExecuteNonQueryAsync(ct);
     }
 
