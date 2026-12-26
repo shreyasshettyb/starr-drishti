@@ -56,8 +56,6 @@ services:
     container_name: starr-drishti-api
     restart: unless-stopped
     depends_on:
-      postgres:
-        condition: service_healthy
       migrate:
         condition: service_completed_successfully
     ports:
@@ -92,6 +90,7 @@ services:
     volumes:
       - starr_files:/data/files
       - starr_dpkeys:/home/app/.aspnet/DataProtection-Keys
+      - ./evals/expected:/app/evals/expected:ro
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://localhost:8080/api/health || exit 1"]
       interval: 10s
@@ -111,8 +110,6 @@ services:
     restart: unless-stopped
     stop_grace_period: 50s
     depends_on:
-      postgres:
-        condition: service_healthy
       migrate:
         condition: service_completed_successfully
     env_file:
