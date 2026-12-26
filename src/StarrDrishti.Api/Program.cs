@@ -390,7 +390,7 @@ app.MapGet("/api/claims", async (
 
     if (!string.IsNullOrWhiteSpace(search))
     {
-        where.Add("(c.external_claim_id ILIKE @search OR c.policy_number ILIKE @search)");
+        where.Add("(c.external_claim_id ILIKE @search OR c.policy_number ILIKE @search OR c.extracted_fields->>'patient_name' ILIKE @search OR c.policy_snapshot->>'patient_name' ILIKE @search)");
         cmd.Parameters.AddWithValue("search", $"%{search.Trim()}%");
     }
 
@@ -400,6 +400,7 @@ app.MapGet("/api/claims", async (
             c.id,
             c.external_claim_id,
             c.policy_number,
+            COALESCE(c.extracted_fields->>'patient_name', c.policy_snapshot->>'patient_name') AS patient_name,
             c.status,
             c.decision,
             c.billed_amount,
@@ -422,13 +423,14 @@ app.MapGet("/api/claims", async (
             id = reader.GetGuid(0),
             external_claim_id = reader.GetString(1),
             policy_number = reader.GetString(2),
-            status = reader.GetString(3),
-            decision = reader.IsDBNull(4) ? null : reader.GetString(4),
-            billed_amount = reader.IsDBNull(5) ? (decimal?)null : reader.GetDecimal(5),
-            payable_amount = reader.IsDBNull(6) ? (decimal?)null : reader.GetDecimal(6),
-            fraud_flags = reader.IsDBNull(7) ? Array.Empty<string>() : reader.GetFieldValue<string[]>(7),
-            soap_status = reader.IsDBNull(8) ? null : reader.GetString(8),
-            created_at = reader.GetFieldValue<DateTimeOffset>(9)
+            patient_name = reader.IsDBNull(3) ? null : reader.GetString(3),
+            status = reader.GetString(4),
+            decision = reader.IsDBNull(5) ? null : reader.GetString(5),
+            billed_amount = reader.IsDBNull(6) ? (decimal?)null : reader.GetDecimal(6),
+            payable_amount = reader.IsDBNull(7) ? (decimal?)null : reader.GetDecimal(7),
+            fraud_flags = reader.IsDBNull(8) ? Array.Empty<string>() : reader.GetFieldValue<string[]>(8),
+            soap_status = reader.IsDBNull(9) ? null : reader.GetString(9),
+            created_at = reader.GetFieldValue<DateTimeOffset>(10)
         });
     }
 
@@ -444,6 +446,7 @@ app.MapGet("/api/claims/{id:guid}", async (
     await using var conn = await ds.OpenConnectionAsync(ct);
 
     object? claim = null;
+    int currentSubmissionVersion = 1;
     await using (var cmd = new NpgsqlCommand("""
         SELECT
             id, external_claim_id, source, policy_number, network_hospital, claim_type,
@@ -452,7 +455,7 @@ app.MapGet("/api/claims/{id:guid}", async (
             reviewed_by_user_id, reviewed_at,
             policy_snapshot::text, extracted_fields::text, fraud_flags, fraud_evidence::text,
             stage_timings_ms::text, llm_tokens_in, llm_tokens_out,
-            error_message, created_at, updated_at, completed_at
+            error_message, created_at, updated_at, completed_at, submission_version
         FROM claims
         WHERE id = @id;
         """, conn))
@@ -462,6 +465,7 @@ app.MapGet("/api/claims/{id:guid}", async (
         if (!await r.ReadAsync(ct))
             return Results.NotFound(new { error = $"Claim '{id}' not found." });
 
+        currentSubmissionVersion = r.GetInt32(28);
         claim = new
         {
             id = r.GetGuid(0),
@@ -499,11 +503,12 @@ app.MapGet("/api/claims/{id:guid}", async (
     await using (var cmd = new NpgsqlCommand("""
         SELECT id, original_filename, mime_type, file_size_bytes, page_count, processing_status, error_message, created_at
         FROM claim_documents
-        WHERE claim_id = @id
+        WHERE claim_id = @id AND submission_version = @currentSubmissionVersion
         ORDER BY created_at ASC;
         """, conn))
     {
         cmd.Parameters.AddWithValue("id", id);
+        cmd.Parameters.AddWithValue("currentSubmissionVersion", currentSubmissionVersion);
         await using var r = await cmd.ExecuteReaderAsync(ct);
         while (await r.ReadAsync(ct))
         {
@@ -523,13 +528,15 @@ app.MapGet("/api/claims/{id:guid}", async (
 
     var pages = new List<object>();
     await using (var cmd = new NpgsqlCommand("""
-        SELECT id, document_id, page_number, page_type, detected_language, is_handwritten, confidence, raw_script_text, english_text
-        FROM claim_pages
-        WHERE claim_id = @id
-        ORDER BY document_id, page_number ASC;
+        SELECT p.id, p.document_id, p.page_number, p.page_type, p.detected_language, p.is_handwritten, p.confidence, p.raw_script_text, p.english_text
+        FROM claim_pages p
+        INNER JOIN claim_documents d ON d.id = p.document_id AND d.claim_id = p.claim_id
+        WHERE p.claim_id = @id AND d.submission_version = @currentSubmissionVersion
+        ORDER BY p.document_id, p.page_number ASC;
         """, conn))
     {
         cmd.Parameters.AddWithValue("id", id);
+        cmd.Parameters.AddWithValue("currentSubmissionVersion", currentSubmissionVersion);
         await using var r = await cmd.ExecuteReaderAsync(ct);
         while (await r.ReadAsync(ct))
         {
@@ -819,7 +826,7 @@ app.MapPost("/api/claims/{id:guid}/decision", async (
 
     if (isChanged && string.IsNullOrWhiteSpace(req.OverrideReason))
     {
-        return Results.BadRequest(new { error = "override_reason is required when changing decision or payable_amount." });
+        return Results.BadRequest(new { error = "Please enter a brief reason explaining why you are overriding the decision or payable amount." });
     }
 
     var nextVersion = currentVersion + 1;
@@ -1229,4 +1236,7 @@ static bool IsSafeExternalUrl(string rawUrl)
 }
 
 sealed record LoginRequest(string Email, string Password);
-sealed record OfficerDecisionRequest(string Decision, decimal PayableAmount, string? OverrideReason);
+sealed record OfficerDecisionRequest(
+    [property: System.Text.Json.Serialization.JsonPropertyName("decision")] string Decision,
+    [property: System.Text.Json.Serialization.JsonPropertyName("payable_amount")] decimal PayableAmount,
+    [property: System.Text.Json.Serialization.JsonPropertyName("override_reason")] string? OverrideReason);
