@@ -76,10 +76,7 @@ function Badge({ children, tone = 'slate', dot = false }) {
 
 function BrandMark() {
   return (
-    <div
-      className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-white"
-      style={{ backgroundColor: 'var(--accent)' }}
-    >
+    <div className="brand-gradient flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-white shadow-sm">
       <svg viewBox="0 0 24 24" className="h-4 w-4" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
         <path d="M12 3v18M3 12h18" />
       </svg>
@@ -272,7 +269,7 @@ function LoginScreen({ onLoggedIn, theme, onToggleTheme }) {
   }
 
   return (
-    <div className="relative flex min-h-screen items-center justify-center p-4" style={{ backgroundColor: 'var(--bg-canvas)' }}>
+    <div className="hero-login-bg relative flex min-h-screen items-center justify-center p-4">
       <div className="absolute right-5 top-5">
         <ThemeToggle theme={theme} onToggle={onToggleTheme} />
       </div>
@@ -807,7 +804,7 @@ function ClaimDetailView({ claimId, onBack }) {
     try {
       await submitDecision(claimId, { decision, payable_amount: nextPayable, override_reason: overrideReason.trim() || null });
       setOverrideReason('');
-      setSaveMsg('Decision saved and queued for SOAP sync.');
+      setSaveMsg('Decision saved and queued for Core System sync.');
       await load();
     } catch (err) {
       setError(err.message);
@@ -818,13 +815,13 @@ function ClaimDetailView({ claimId, onBack }) {
 
   async function handleSoapRetry() {
     setError(''); setSaveMsg('');
-    try { await retrySoapSync(claimId); setSaveMsg('SOAP sync reset to pending.'); await load(); }
+    try { await retrySoapSync(claimId); setSaveMsg('Core System sync reset to pending.'); await load(); }
     catch (err) { setError(err.message); }
   }
 
   async function handleSoapReconcile() {
     setError(''); setSaveMsg('');
-    try { const res = await reconcileSoapSync(claimId); setSaveMsg(`SOAP reconciled: ${res.core_status_raw || res.coreStatusRaw || 'ok'}`); await load(); }
+    try { const res = await reconcileSoapSync(claimId); setSaveMsg(`Core System reconciled: ${res.core_status_raw || res.coreStatusRaw || 'ok'}`); await load(); }
     catch (err) { setError(err.message); }
   }
 
@@ -979,10 +976,10 @@ function ClaimDetailView({ claimId, onBack }) {
       {error && <div className="rounded-lg border px-3.5 py-2.5 text-sm" style={{ backgroundColor: 'var(--danger-soft)', borderColor: 'var(--danger-border)', color: 'var(--danger-text)' }}>{error}</div>}
       {saveMsg && <div className="rounded-lg border px-3.5 py-2.5 text-sm" style={{ backgroundColor: 'var(--success-soft)', borderColor: 'var(--success-border)', color: 'var(--success-text)' }}>{saveMsg}</div>}
 
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-        {/* Document Viewer */}
-        <div className="panel p-4">
-          <div className="mb-3 flex flex-wrap items-center gap-2">
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-12 lg:items-start">
+        {/* Sticky Document Viewer fills viewport height cleanly with no wasted whitespace */}
+        <div className="panel p-3.5 lg:col-span-6 lg:sticky lg:top-20">
+          <div className="mb-2.5 flex flex-wrap items-center gap-2">
             <h3 className="mr-auto text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>Documents</h3>
             {documents.map((doc) => (
               <button
@@ -990,7 +987,7 @@ function ClaimDetailView({ claimId, onBack }) {
                 onClick={() => { setSelectedDocId(doc.id); setTargetPage(1); }}
                 className="rounded-md px-2.5 py-1 text-xs font-medium cursor-pointer"
                 style={{
-                  backgroundColor: selectedDocId === doc.id ? 'var(--accent)' : 'var(--bg-elevated)',
+                  background: selectedDocId === doc.id ? 'var(--accent-gradient)' : 'var(--bg-elevated)',
                   color: selectedDocId === doc.id ? '#FFFFFF' : 'var(--text-secondary)',
                 }}
               >
@@ -998,7 +995,14 @@ function ClaimDetailView({ claimId, onBack }) {
               </button>
             ))}
           </div>
-          <div className="h-[540px] overflow-hidden rounded-lg border" style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)' }}>
+          <div
+            className="overflow-hidden rounded-lg border"
+            style={{
+              height: 'clamp(480px, calc(100vh - 190px), 780px)',
+              backgroundColor: 'var(--bg-input)',
+              borderColor: 'var(--border-subtle)',
+            }}
+          >
             {docBlob ? (
               docBlob.type.startsWith('image/') ? (
                 <img src={docBlob.url} alt="Claim document" className="h-full w-full object-contain" />
@@ -1010,7 +1014,7 @@ function ClaimDetailView({ claimId, onBack }) {
             )}
           </div>
           {hasDistinctOcrText && (
-            <div className="panel-muted mt-3 p-3 text-xs">
+            <div className="panel-muted mt-2.5 p-2.5 text-xs">
               <button type="button" onClick={() => setShowPageOcr((v) => !v)} className="flex w-full items-center justify-between font-medium cursor-pointer" style={{ color: 'var(--text-primary)' }}>
                 <span>Extracted Page Text · p.{activePage.page_number} ({activePage.detected_language})</span>
                 <span style={{ color: 'var(--accent-text)' }}>{showPageOcr ? 'Hide' : 'Show'}</span>
@@ -1031,59 +1035,64 @@ function ClaimDetailView({ claimId, onBack }) {
           )}
         </div>
 
-        {/* Summary & Controls */}
-        <div className="space-y-4">
-          <div className="grid grid-cols-3 gap-3">
-            <div className="panel p-3.5">
-              <div className="text-[11px] font-medium" style={{ color: 'var(--text-muted)' }}>Billed</div>
-              <div className="font-mono-num mt-1 text-base font-semibold">{fmtMoney(claim.billed_amount)}</div>
+        {/* Right Review Panel — tightly organized to avoid empty space */}
+        <div className="space-y-3.5 lg:col-span-6">
+          {/* Unified Financial Summary + Breakdown Bar */}
+          <div className="panel p-4 space-y-3">
+            <div className="grid grid-cols-3 gap-3">
+              <div>
+                <div className="text-[11px] font-medium" style={{ color: 'var(--text-muted)' }}>Billed</div>
+                <div className="font-mono-num mt-0.5 text-base font-semibold">{fmtMoney(claim.billed_amount)}</div>
+              </div>
+              <div>
+                <div className="text-[11px] font-medium" style={{ color: 'var(--text-muted)' }}>Deducted</div>
+                <div className="font-mono-num mt-0.5 text-base font-semibold" style={{ color: 'var(--danger-text)' }}>{fmtMoney(claim.deducted_amount)}</div>
+              </div>
+              <div>
+                <div className="text-[11px] font-medium" style={{ color: 'var(--text-muted)' }}>Payable</div>
+                <div className="font-mono-num mt-0.5 text-base font-semibold" style={{ color: 'var(--success-text)' }}>{fmtMoney(claim.payable_amount)}</div>
+              </div>
             </div>
-            <div className="panel p-3.5">
-              <div className="text-[11px] font-medium" style={{ color: 'var(--text-muted)' }}>Deducted</div>
-              <div className="font-mono-num mt-1 text-base font-semibold" style={{ color: 'var(--danger-text)' }}>{fmtMoney(claim.deducted_amount)}</div>
-            </div>
-            <div className="panel p-3.5">
-              <div className="text-[11px] font-medium" style={{ color: 'var(--text-muted)' }}>Payable</div>
-              <div className="font-mono-num mt-1 text-base font-semibold" style={{ color: 'var(--success-text)' }}>{fmtMoney(claim.payable_amount)}</div>
+            <div className="border-t pt-3" style={{ borderColor: 'var(--border-subtle)' }}>
+              <PayableBreakdownBar billed={claim.billed_amount} payable={claim.payable_amount} deducted={claim.deducted_amount} />
             </div>
           </div>
 
-          <PayableBreakdownBar billed={claim.billed_amount} payable={claim.payable_amount} deducted={claim.deducted_amount} />
-
           {claim.decision_reason && (
-            <div className="rounded-lg border p-3.5" style={{ backgroundColor: 'var(--info-soft)', borderColor: 'var(--info-border)' }}>
+            <div className="rounded-lg border p-3" style={{ backgroundColor: 'var(--info-soft)', borderColor: 'var(--info-border)' }}>
               <div className="text-xs font-semibold" style={{ color: 'var(--info-text)' }}>Decision Reason</div>
               <p className="mt-1 text-xs leading-relaxed" style={{ color: 'var(--text-primary)' }}>{claim.decision_reason}</p>
             </div>
           )}
 
+          {/* Extracted Fields — compact 3-col grid on xl */}
           {claim.extracted_fields && (
-            <div className="panel p-4">
-              <div className="mb-2.5 text-xs font-semibold" style={{ color: 'var(--text-primary)' }}>
-                Extracted Fields <span className="font-normal" style={{ color: 'var(--text-muted)' }}>(click to jump to page)</span>
+            <div className="panel p-3.5">
+              <div className="mb-2 text-xs font-semibold" style={{ color: 'var(--text-primary)' }}>
+                Extracted Fields <span className="font-normal" style={{ color: 'var(--text-muted)' }}>(click citation to jump)</span>
               </div>
-              <div className="grid grid-cols-1 gap-2 text-xs sm:grid-cols-2">
+              <div className="grid grid-cols-2 gap-2 text-xs sm:grid-cols-3">
                 {[
                   ['patient_name', 'Patient Name', claim.extracted_fields.patient_name],
                   ['patient_age', 'Patient Age', claim.extracted_fields.patient_age],
                   ['hospital_name', 'Hospital', claim.extracted_fields.hospital_name],
-                  ['admission_date', 'Admission Date', claim.extracted_fields.admission_date],
-                  ['discharge_date', 'Discharge Date', claim.extracted_fields.discharge_date],
-                  ['length_of_stay_days', 'Length of Stay', claim.extracted_fields.length_of_stay_days != null ? `${claim.extracted_fields.length_of_stay_days} day(s)` : null],
+                  ['admission_date', 'Admission', claim.extracted_fields.admission_date],
+                  ['discharge_date', 'Discharge', claim.extracted_fields.discharge_date],
+                  ['length_of_stay_days', 'LOS', claim.extracted_fields.length_of_stay_days != null ? `${claim.extracted_fields.length_of_stay_days} day(s)` : null],
                   ['primary_diagnosis', 'Diagnosis', claim.extracted_fields.primary_diagnosis],
-                  ['room_category', 'Room Category', claim.extracted_fields.room_category],
+                  ['room_category', 'Room', claim.extracted_fields.room_category],
                   ['printed_bill_total', 'Total Billed', (claim.extracted_fields.printed_bill_total ?? claim.extracted_fields.total_billed) != null ? fmtMoney(claim.extracted_fields.printed_bill_total ?? claim.extracted_fields.total_billed) : null],
                 ].map(([key, label, value]) => {
                   const cite = field_citations?.[key] || (key === 'printed_bill_total' ? field_citations?.total_billed : null);
                   if (value === null || value === undefined || value === '') return null;
                   return (
-                    <div key={key} className="panel-muted px-2.5 py-2">
+                    <div key={key} className="panel-muted px-2.5 py-1.5">
                       <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>{label}</div>
                       <div className="mt-0.5 flex flex-wrap items-center justify-between gap-1">
-                        <span className={key === 'printed_bill_total' ? 'font-mono-num font-semibold' : 'font-medium'}>{String(value)}</span>
+                        <span className={key === 'printed_bill_total' ? 'font-mono-num font-semibold' : 'font-medium truncate'}>{String(value)}</span>
                         {cite && (
                           <button type="button" onClick={() => handleJumpToFieldCitation(cite)} className="text-[10px] hover:underline cursor-pointer" style={{ color: 'var(--accent-text)' }}>
-                            [{cite.document_filename || cite.page_type || 'doc'} · p.{cite.page_number || 1}]
+                            [p.{cite.page_number || 1}]
                           </button>
                         )}
                       </div>
@@ -1096,30 +1105,27 @@ function ClaimDetailView({ claimId, onBack }) {
 
           {/* Network toggle */}
           <div
-            className="rounded-lg border p-3.5"
+            className="rounded-lg border p-3"
             style={{
               backgroundColor: isNetUnknown ? 'var(--warning-soft)' : 'var(--bg-surface)',
               borderColor: isNetUnknown ? 'var(--warning-border)' : 'var(--border-subtle)',
             }}
           >
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <div className="flex items-center text-xs font-semibold" style={{ color: 'var(--text-primary)' }}>
-                  Hospital Network Status <InfoTooltip {...TOOLTIP_CONTENT.nonNetwork} />
-                </div>
-                <div className="mt-1 flex items-center gap-2 text-xs">
-                  <Badge dot tone={isNetUnknown ? 'amber' : isNet ? 'green' : 'red'}>
-                    {isNetUnknown ? 'Unknown' : isNet ? 'Network' : 'Non-Network'}
-                  </Badge>
-                  {claim.extracted_fields?.hospital_name && <span style={{ color: 'var(--text-muted)' }}>{claim.extracted_fields.hospital_name}</span>}
-                </div>
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <span className="inline-flex items-center font-semibold" style={{ color: 'var(--text-primary)' }}>
+                  Hospital Network <InfoTooltip {...TOOLTIP_CONTENT.nonNetwork} />
+                </span>
+                <Badge dot tone={isNetUnknown ? 'amber' : isNet ? 'green' : 'red'}>
+                  {isNetUnknown ? 'Unknown' : isNet ? 'Network' : 'Non-Network'}
+                </Badge>
               </div>
               <div className="flex gap-2">
                 <button
                   type="button"
                   disabled={updatingNetwork || claim.status === 'processing'}
                   onClick={() => handleSetNetwork(true)}
-                  className="rounded-md px-3 py-1.5 text-xs font-medium cursor-pointer disabled:opacity-50"
+                  className="rounded-md px-3 py-1 text-xs font-medium cursor-pointer disabled:opacity-50"
                   style={{
                     backgroundColor: isNet ? 'var(--success)' : 'var(--bg-elevated)',
                     color: isNet ? '#FFFFFF' : 'var(--text-secondary)',
@@ -1132,7 +1138,7 @@ function ClaimDetailView({ claimId, onBack }) {
                   type="button"
                   disabled={updatingNetwork || claim.status === 'processing'}
                   onClick={() => handleSetNetwork(false)}
-                  className="rounded-md px-3 py-1.5 text-xs font-medium cursor-pointer disabled:opacity-50"
+                  className="rounded-md px-3 py-1 text-xs font-medium cursor-pointer disabled:opacity-50"
                   style={{
                     backgroundColor: effNet === false ? 'var(--danger)' : 'var(--bg-elevated)',
                     color: effNet === false ? '#FFFFFF' : 'var(--text-secondary)',
@@ -1145,7 +1151,7 @@ function ClaimDetailView({ claimId, onBack }) {
             </div>
           </div>
 
-          {/* Officer Decision */}
+          {/* Officer Decision + Core System Sync */}
           <form onSubmit={handleSaveDecision} className="panel space-y-3 p-4">
             <h3 className="text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>Officer Decision</h3>
             <div className="grid grid-cols-2 gap-3">
@@ -1172,10 +1178,10 @@ function ClaimDetailView({ claimId, onBack }) {
               <div className="flex items-center gap-2 text-xs">
                 {soap_sync_record && (
                   <>
-                    <span style={{ color: 'var(--text-muted)' }}>SOAP:</span>
+                    <span style={{ color: 'var(--text-muted)' }}>Core System:</span>
                     <Badge dot tone={soap_sync_record.soap_status === 'synced' ? 'green' : soap_sync_record.soap_status === 'failed' ? 'red' : 'amber'}>{soap_sync_record.soap_status}</Badge>
                     {soap_sync_record.soap_status === 'failed' && (
-                      <button type="button" onClick={handleSoapRetry} className="rounded-md px-2.5 py-1 font-medium text-white cursor-pointer" style={{ backgroundColor: 'var(--warning)' }}>Retry SOAP</button>
+                      <button type="button" onClick={handleSoapRetry} className="rounded-md px-2.5 py-1 font-medium text-white cursor-pointer" style={{ backgroundColor: 'var(--warning)' }}>Retry Sync</button>
                     )}
                   </>
                 )}
@@ -1184,34 +1190,12 @@ function ClaimDetailView({ claimId, onBack }) {
             </div>
           </form>
 
-          <CategorySpendBars lineItems={lineItems} />
-
           {fraudEvidence.length > 0 && (
-            <div className="rounded-lg border p-4" style={{ backgroundColor: 'var(--danger-soft)', borderColor: 'var(--danger-border)' }}>
-              <h3 className="mb-2 text-sm font-semibold" style={{ color: 'var(--danger-text)' }}>Fraud Evidence</h3>
-              <pre className="max-h-40 overflow-auto text-xs">{JSON.stringify(fraudEvidence, null, 2)}</pre>
+            <div className="rounded-lg border p-3.5" style={{ backgroundColor: 'var(--danger-soft)', borderColor: 'var(--danger-border)' }}>
+              <h3 className="mb-1.5 text-xs font-semibold" style={{ color: 'var(--danger-text)' }}>Fraud Evidence</h3>
+              <pre className="max-h-36 overflow-auto text-xs">{JSON.stringify(fraudEvidence, null, 2)}</pre>
             </div>
           )}
-
-          {/* Audit Trail */}
-          <div className="panel p-4">
-            <h3 className="mb-2 text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>Audit Trail</h3>
-            <div className="max-h-44 space-y-2 overflow-y-auto text-xs">
-              {audit_events.length === 0 ? (
-                <p style={{ color: 'var(--text-muted)' }}>No audit events yet.</p>
-              ) : (
-                audit_events.map((ev) => (
-                  <div key={ev.id} className="panel-muted p-2.5">
-                    <div className="flex justify-between font-medium">
-                      <span>{ev.event_type}</span>
-                      <span className="font-mono-num text-[10px]" style={{ color: 'var(--text-muted)' }}>{new Date(ev.created_at).toLocaleString()}</span>
-                    </div>
-                    <div className="mt-0.5 text-[11px]" style={{ color: 'var(--text-muted)' }}>by {ev.actor_label} ({ev.actor_type})</div>
-                  </div>
-                ))
-              )}
-            </div>
-          </div>
 
           {/* Copilot */}
           <div className="panel overflow-hidden">
@@ -1243,7 +1227,7 @@ function ClaimDetailView({ claimId, onBack }) {
                   ))}
                 </div>
                 {chatMessages.length > 0 && (
-                  <div className="max-h-72 space-y-2 overflow-y-auto pr-1">
+                  <div className="max-h-64 space-y-2 overflow-y-auto pr-1">
                     {chatMessages.map((msg) => (
                       <div
                         key={msg.id}
@@ -1295,6 +1279,29 @@ function ClaimDetailView({ claimId, onBack }) {
                   <button type="submit" disabled={chatBusy || !chatInput.trim()} className="btn-primary px-3.5 py-1.5 text-xs">{chatBusy ? 'Asking…' : 'Ask'}</button>
                 </form>
               </div>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* Balanced 2-column Analytics + Audit Trail Row (zero wasted vertical space) */}
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+        <CategorySpendBars lineItems={lineItems} />
+        <div className="panel p-4">
+          <h3 className="mb-2.5 text-xs font-semibold" style={{ color: 'var(--text-primary)' }}>Audit Trail ({audit_events.length})</h3>
+          <div className="max-h-48 space-y-2 overflow-y-auto text-xs pr-1">
+            {audit_events.length === 0 ? (
+              <p style={{ color: 'var(--text-muted)' }}>No audit events yet.</p>
+            ) : (
+              audit_events.map((ev) => (
+                <div key={ev.id} className="panel-muted p-2.5">
+                  <div className="flex justify-between font-medium">
+                    <span>{ev.event_type}</span>
+                    <span className="font-mono-num text-[10px]" style={{ color: 'var(--text-muted)' }}>{new Date(ev.created_at).toLocaleString()}</span>
+                  </div>
+                  <div className="mt-0.5 text-[11px]" style={{ color: 'var(--text-muted)' }}>by {ev.actor_label} ({ev.actor_type})</div>
+                </div>
+              ))
             )}
           </div>
         </div>
@@ -1635,14 +1642,14 @@ export default function App() {
             : 'Claims Dashboard';
 
   return (
-    <div className="flex min-h-screen" style={{ backgroundColor: 'var(--bg-canvas)' }}>
+    <div className="flex min-h-screen">
       {/* Mobile Sidebar Overlay */}
       {sidebarOpen && <div className="fixed inset-0 z-30 bg-black/40 lg:hidden" onClick={() => setSidebarOpen(false)} />}
 
       {/* Left Sidebar (Medical Admin Panel Style) */}
       <aside
-        className={`fixed inset-y-0 left-0 z-40 flex w-60 flex-col border-r transition-transform lg:sticky lg:top-0 lg:h-screen lg:translate-x-0 ${sidebarOpen ? 'translate-x-0' : '-translate-x-full'}`}
-        style={{ backgroundColor: 'var(--bg-sidebar)', borderColor: 'var(--border-subtle)' }}
+        className={`sidebar-surface fixed inset-y-0 left-0 z-40 flex w-60 flex-col border-r transition-transform lg:sticky lg:top-0 lg:h-screen lg:translate-x-0 ${sidebarOpen ? 'translate-x-0' : '-translate-x-full'}`}
+        style={{ borderColor: 'var(--border-subtle)' }}
       >
         <div className="flex h-16 items-center gap-2.5 border-b px-5" style={{ borderColor: 'var(--border-subtle)' }}>
           <BrandMark />
@@ -1951,7 +1958,7 @@ export default function App() {
                         <SortableTh label="Billed ₹" sortKey="billed_amount" sortState={qSort} onSort={toggleQSort} align="right" />
                         <SortableTh label="Payable ₹" sortKey="payable_amount" sortState={qSort} onSort={toggleQSort} align="right" />
                         <SortableTh label="Date" sortKey="updated_at" sortState={qSort} onSort={toggleQSort} />
-                        <th className="px-4 py-2.5 text-left text-[11px] font-medium" style={{ color: 'var(--text-muted)' }}>Flags / SOAP</th>
+                        <th className="px-4 py-2.5 text-left text-[11px] font-medium" style={{ color: 'var(--text-muted)' }}>Flags</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -2001,9 +2008,7 @@ export default function App() {
                               </td>
                               <td className="px-4 py-3">
                                 <div className="flex flex-wrap gap-1">
-                                  {c.fraud_flags?.map((f) => <Badge key={f} dot tone="red">{f}</Badge>)}
-                                  {c.soap_status && <Badge tone={c.soap_status === 'synced' ? 'green' : c.soap_status === 'failed' ? 'red' : 'amber'}>{c.soap_status}</Badge>}
-                                  {!c.fraud_flags?.length && !c.soap_status && <span style={{ color: 'var(--text-faint)' }}>—</span>}
+                                  {c.fraud_flags?.length ? c.fraud_flags.map((f) => <Badge key={f} dot tone="red">{f}</Badge>) : <span style={{ color: 'var(--text-faint)' }}>—</span>}
                                 </div>
                               </td>
                             </tr>

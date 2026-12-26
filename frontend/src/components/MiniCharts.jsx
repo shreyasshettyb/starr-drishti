@@ -78,7 +78,7 @@ export function ClaimsOverviewBarChart({ claims }) {
             Billed
           </span>
           <span className="inline-flex items-center gap-1.5">
-            <span className="h-2.5 w-2.5 rounded-sm" style={{ backgroundColor: 'var(--accent)' }} />
+            <span className="bar-gradient h-2.5 w-2.5 rounded-sm" />
             Payable
           </span>
         </div>
@@ -99,8 +99,8 @@ export function ClaimsOverviewBarChart({ claims }) {
                 />
                 <div
                   title={`${g.label} Payable (${g.count}): ${fmtCompactInr(g.payable)}`}
-                  className="w-3 sm:w-4 rounded-t-sm transition-all duration-300"
-                  style={{ height: `${pH}%`, backgroundColor: 'var(--accent)' }}
+                  className="bar-gradient w-3 sm:w-4 rounded-t-sm transition-all duration-300"
+                  style={{ height: `${pH}%` }}
                 />
               </div>
             </div>
@@ -251,9 +251,9 @@ export function PayableBreakdownBar({ billed, payable, deducted }) {
   const dedPct = Math.min(100 - payPct, (d / denom) * 100);
 
   return (
-    <div className="panel p-4">
-      <div className="mb-2 flex items-center justify-between text-xs">
-        <span className="font-semibold" style={{ color: 'var(--text-primary)' }}>
+    <div>
+      <div className="mb-1.5 flex items-center justify-between text-xs">
+        <span className="font-medium" style={{ color: 'var(--text-secondary)' }}>
           Payable Breakdown
         </span>
         <div className="flex items-center gap-3 font-mono-num text-[11px]">
@@ -422,7 +422,7 @@ export function StageLatencyChart({ timings }) {
           <div key={row.stage} className="grid grid-cols-[150px_1fr_64px] items-center gap-3 text-xs">
             <span className="truncate font-medium" style={{ color: 'var(--text-secondary)' }}>{row.stage}</span>
             <div className="h-2 w-full overflow-hidden rounded-full" style={{ backgroundColor: 'var(--bg-elevated)' }}>
-              <div className="h-full rounded-full" style={{ width: `${Math.max(2, (row.ms / maxMs) * 100)}%`, backgroundColor: 'var(--accent)' }} />
+              <div className="h-full rounded-full" style={{ width: `${Math.max(2, (row.ms / maxMs) * 100)}%`, background: 'var(--accent-gradient)' }} />
             </div>
             <span className="font-mono-num text-right text-[11px]" style={{ color: 'var(--text-primary)' }}>{label}</span>
           </div>
