@@ -501,27 +501,29 @@ public sealed class EvalRunnerService
             var ruleTraceJson = string.IsNullOrWhiteSpace(li.RuleTraceJson) ? "{}" : li.RuleTraceJson;
             await using (var insCmd = new NpgsqlCommand("""
                 INSERT INTO claim_line_items (
-                    claim_id, document_id, source_page,
+                    claim_id, document_id, source_page, bill_key,
                     description, charge_category, billed_amount, deducted_amount, payable_amount,
-                    deduction_rule_code, rule_trace_json,
+                    rule_version, deduction_rule_code, rule_trace_json,
                     is_duplicate_within_claim, confidence
                 )
                 VALUES (
-                    @claimId, @docId, @sourcePage,
+                    @claimId, @docId, @sourcePage, @billKey,
                     @description, @category, @billed, @deducted, @payable,
-                    @ruleCode, @ruleTrace::jsonb,
+                    @ruleVersion, @ruleCode, @ruleTrace::jsonb,
                     @isDuplicate, @confidence
                 );
                 """, conn, tx))
             {
                 insCmd.Parameters.AddWithValue("claimId", claimId);
                 insCmd.Parameters.AddWithValue("docId", (object?)docId ?? DBNull.Value);
-                insCmd.Parameters.AddWithValue("sourcePage", li.SourcePage);
+                insCmd.Parameters.AddWithValue("sourcePage", Math.Max(1, li.SourcePage));
+                insCmd.Parameters.AddWithValue("billKey", (object?)li.BillKey ?? DBNull.Value);
                 insCmd.Parameters.AddWithValue("description", li.Description);
                 insCmd.Parameters.AddWithValue("category", li.ChargeCategory);
                 insCmd.Parameters.AddWithValue("billed", li.BilledAmount);
                 insCmd.Parameters.AddWithValue("deducted", li.DeductedAmount);
                 insCmd.Parameters.AddWithValue("payable", li.PayableAmount);
+                insCmd.Parameters.AddWithValue("ruleVersion", activeRuleVersion);
                 insCmd.Parameters.AddWithValue("ruleCode", (object?)li.DeductionRuleCode ?? DBNull.Value);
                 insCmd.Parameters.AddWithValue("ruleTrace", ruleTraceJson);
                 insCmd.Parameters.AddWithValue("isDuplicate", li.IsDuplicateWithinClaim);
