@@ -58,8 +58,8 @@ services:
     depends_on:
       migrate:
         condition: service_completed_successfully
-    ports:
-      - "8080:8080"
+    expose:
+      - "8080"
     env_file:
       - .env
     environment:
@@ -148,6 +148,26 @@ services:
       - backend
       - outbound
 
+  caddy:
+    image: docker.io/library/caddy:2-alpine
+    container_name: starr-drishti-caddy
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      CADDY_DOMAIN: ${CADDY_DOMAIN:-localhost}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      - outbound
+
 networks:
   backend:
     internal: true
@@ -157,3 +177,5 @@ volumes:
   starr_pgdata:
   starr_files:
   starr_dpkeys:
+  caddy_data:
+  caddy_config:
