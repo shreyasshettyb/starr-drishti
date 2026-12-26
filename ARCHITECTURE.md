@@ -1,61 +1,72 @@
-# StarrDrishti — Architecture
+# StarrDrishti — Architecture & Rollout Guide
 
-This document summarizes the key architectural pillars, modules (**M1–M6**), and governance/evaluation controls (**G1–G2**) for StarrDrishti. For the full specification, see [docs/SYSTEM_DESIGN.md](docs/SYSTEM_DESIGN.md).
-
----
-
-## M1 — Data Residency, Storage, PII Vaulting & Provider Seam
-
-> **Compliance Notice:** This prototype uses synthetic data only. Files and the database are stored in India, but model inference is not guaranteed to be. Production requires in-country inference before any real patient data is processed.
-
-- **Local On-Premises Storage:** Original claim packets (mixed scanned PDFs and phone-captured images) are stored on a persistent local volume (`/data/files/{claim_id}/{document_id}_{sanitized_filename}`), preventing cross-claim filename collisions and tracking SHA-256 hashes and MIME types in `claim_documents`.
-- **PII Vaulting (`PiiTokenizationVault`):** Strips or tokenizes direct patient identifiers before outbound text-only policy reasoning calls and diagnostic logs (`PII_VAULT_ENABLED=true`).
-- **Provider Seam (`IDocumentIntelligenceProvider`):** All multimodal extraction runs behind `IDocumentIntelligenceProvider` in `StarrDrishti.Application`. Production deployments can swap `GeminiDocumentIntelligenceProvider` (AI Studio) for a private **VPC / Vertex AI Mumbai (`asia-south1`)** implementation via DI with zero changes to adjudication, fraud detection, or the workbench.
+**StarrDrishti** is an AI claims adjudication copilot built for Starr Health on **.NET 11**, **React 19 + Vite + Tailwind**, and **PostgreSQL 16**. It combines multimodal document perception with deterministic C# adjudication, cross-claim fraud screening, an Officer Workbench, and reliable legacy SOAP 1.1 synchronization.
 
 ---
 
-## M2–M6 — Core Claims Pipeline
+## 1. End-to-End Architecture
 
-### M2: Multi-File Gemini Extraction & `llm_cache`
-- All 4–6 files in a claim packet are sent in a single structured JSON request (`responseMimeType = "application/json"`, strict `responseSchema`) as labeled `inlineData` parts to preserve per-file and per-page provenance without merging PDFs.
-- Primary model: `gemini-3.5-flash-lite` (`MINIMAL` thinking); fallback: `gemini-3.1-flash-lite` (`MINIMAL` thinking).
-- Captures canonical claim fields, per-document `admission_date`/`discharge_date`, itemized line items (`document_filename`, `page_number`, `bill_number`, `description`, `category`, `amount`), and multilingual `raw_script_text`/`english_text`.
-- **`llm_cache`:** Keys responses by `sha256(sorted_file_hashes + prompt_version + model)` to guarantee repeatability and avoid redundant API calls. Enforces `GEMINI_RPM_LIMIT` via `System.Threading.RateLimiting` and reschedules `429` responses via `next_attempt_at`.
-
-### M3: Deterministic C# Adjudication Engine
-- Runs in `StarrDrishti.Domain` using C# `decimal` arithmetic (LLM for perception, C# for math).
-- Loads versioned policy rules from `policy_rulesets.rules_json` (`v1` baseline: Family Floater, Senior Care, Smart Health).
-- Exact calculation order: remove non-payables (`5.1`) → proportionate deduction (`4.2` on room rent, nursing, doctor, surgeon, anaesthetist, OT) → cataract sub-limit (`4.3`) → co-pay (`6.1`).
-- Whole-rupee rounding per line item (`MidpointRounding.AwayFromZero`), intra-claim `(hospital, bill_number)` deduplication before summing `total_billed`, and decision precedence `query` → `reject` → `approve`/`partial`.
-
-### M4: 4-Signal Fraud Detection
-All fraud flags are **human review signals** — they never auto-reject a claim:
-1. **`duplicate_bill`:** Cross-claim lookup on normalized `bill_number` and exact `file_sha256`. Flags only the later submission and excludes the current `claim_id`.
-2. **`impossible_dates`:** Checks `admission_date <= discharge_date` on every individual document and canonical claim dates.
-3. **`total_mismatch`:** Flags discrepancies between deduplicated line-item sums and `printed_grand_total` beyond tolerance.
-4. **`name_age_mismatch`:** Compares first/last name tokens separately plus `age`/`dob` across typed documents and SOAP `GetPolicy`; treats handwritten pages as weak evidence.
-
-### M5: Zone 2 Officer Workbench
-- React 19 + Vite + Tailwind + `pdf.js` SPA bundled into `src/StarrDrishti.Api/wwwroot`.
-- Protected by JWT auth (`officer` and `supervisor` roles).
-- Displays filterable claim queue, original PDF/image viewer alongside extracted fields with `(document_id, source_page)` provenance, itemized rule traces, verified policy citations, fraud evidence, and SOAP sync status.
-- Supports officer approval/override with mandatory `override_reason`, incrementing `decision_version` atomically with audit logging and outbox enqueue.
-
-### M6: Legacy SOAP 1.1 Outbox
-- Integrates with `SOAP_ENDPOINT` (`/core`) using explicit `SOAPAction` headers.
-- Session management tracks both the 5-minute TTL and 25-call limit under a `SemaphoreSlim` lock, refreshing proactively and on `SESSION_EXPIRED`.
-- `ClaimIngestionWorker` calls `GetPolicy` **before** adjudication and snapshots member/policy fields onto `claims.policy_snapshot`.
-- `SoapOutboxWorker` reads `soap_sync_records` (transactional outbox) and sends `SubmitClaimDecision` with idempotent `RequestId = {external_claim_id}:v{decision_version}` and uppercase decisions (`APPROVE`, `PARTIAL`, `REJECT`, `QUERY`), plus on-demand `GetClaimStatus` reconciliation.
+```mermaid
+flowchart LR
+    Eval[Eval Hook / Evaluator] -->|POST /api/eval/claims| API[api: RUN_MODE=api]
+    Officer[Officer Workbench SPA] -->|JWT /api/claims/*| API
+    API --> DB[(PostgreSQL 16)]
+    API --> FS[(Shared Volume: /data/files)]
+    DB -->|FOR UPDATE SKIP LOCKED| Worker[worker: RUN_MODE=worker]
+    Worker --> FS
+    Worker -->|GetPolicy SOAP 1.1| SOAP[Starr Legacy SOAP Core]
+    Worker -->|IDocumentIntelligenceProvider| Gemini[Gemini Developer API]
+    Worker -->|Deterministic Rules + Fraud| DB
+    Worker -->|Transactional Outbox| SOAP
+```
 
 ---
 
-## G1/G2 — Evaluation & Audit Governance
+## 2. Milestone Foundations
 
-### G1: Gold-Set Evaluation Harness (100% v1 Baseline)
-- Packaged benchmark at `evals/expected/gold_set_20.json`.
-- Executable via `POST /api/evals/run` and tracked via `GET /api/evals/runs`.
-- Claims initiated by `eval_runner` are isolated from outbound SOAP `SubmitClaimDecision` writes so evaluation runs never mutate the core system.
+### M1 — India Data Residency, PII Vaulting & Provider Seam
+- **Storage & Database Residency**: Uploaded claim documents (`/data/files`) and PostgreSQL 16 data live on-premises or within Indian cloud regions.
+- **PII Tokenization Vault**: Direct patient identifiers are isolated/tokenized before outbound text-only policy reasoning and diagnostic logging (`PII_VAULT_ENABLED=true`).
+- **`IDocumentIntelligenceProvider` Seam**: All document extraction sits behind an application-layer interface so Starr Health can swap Gemini Developer API for an in-country/on-prem VLM via DI without touching adjudication, fraud, or UI code.
+- *Compliance note*: The prototype uses synthetic competition data only. Production deployment requires in-country model inference before processing real PHI/PII.
 
-### G2: Immutable PostgreSQL `audit_events` Enforcement
-- `db/001_schema.sql` and `db/002_hardening.sql` enforce an append-only `audit_events` table via PostgreSQL triggers blocking `UPDATE`, `DELETE`, and `TRUNCATE`.
-- The runtime database role (`starr_app`, created by `db/init/01-roles.sh`) has no DDL privileges and is explicitly revoked from mutating `audit_events` or `schema_migrations`.
+### M2–M6 — Extraction, Deterministic Math, Fraud, Workbench & SOAP Outbox
+- **Gemini Extraction + `llm_cache`**: All claim packet files are sent in one labeled multimodal request returning strict structured JSON with page-level provenance (`document_filename`, `source_page`, `raw_script_text`, `english_text`). SHA-256 response caching in `llm_cache` eliminates redundant LLM calls and stabilizes eval runs.
+- **Deterministic C# Rules Engine (`StarrDrishti.Domain`)**: Zero external dependencies. Executes Clause 5.1 non-payables → Clause 4.1/4.2 room-rent cap & proportionate deduction → Clause 4.3 cataract sub-limit → Clause 6.1 co-pay in exact `decimal` arithmetic with `AwayFromZero` rounding.
+- **4-Signal Fraud Detection**: Screens `duplicate_bill` (cross-claim normalized bill number + `file_sha256`), `impossible_dates` (per-document date inversion checks), `total_mismatch` (printed bill total vs. deduplicated line-item sum), and `name_age_mismatch` (against SOAP `GetPolicy`). Fraud flags always route to `query` for human review—never auto-reject.
+- **Zone 2 Officer Workbench**: React 19 SPA with JWT auth (`officer`/`supervisor`), document viewer, line-item rule traces, verified policy citations, decision override workflow, and `EvalsView`.
+- **SOAP 1.1 Transactional Outbox (`soap_sync_records`)**: `SoapOutboxWorker` delivers claim decisions asynchronously with idempotency keys (`{claim_id}:v{decision_version}`), exponential backoff retry, and on-demand `GetClaimStatus` reconciliation.
+
+### G1 / G2 — Reproducible Eval Harness & Immutable Audit Trail
+- **Eval Harness (`EvalRunnerService`)**: Evaluates `gold_set_20` and `m7_eval_set` directly from persisted extractions and policy snapshots, recording `field_f1`, `payable_mae`, `exact_match_pct`, `decision_accuracy`, and `claim_type` match in `eval_runs`.
+- **Immutable `audit_events`**: Append-only table enforced by PostgreSQL triggers and least-privilege `starr_app` role grants (`UPDATE`, `DELETE`, `TRUNCATE` revoked). Records every intake, re-adjudication, network status update, officer override, and SOAP sync event.
+
+---
+
+## 3. M7 Zero-Breakage Rollout Strategy
+
+Deploying policy rule changes into a live claims engine carries three primary risks: breaking historical claims, locking production tables during DDL, and dropping in-flight claims during container restarts. M7 eliminates all three:
+
+1. **Date-Routed Concurrent Rulesets (`v1` + `v2`)**:
+   - `rules/starr-rules-v1.json` remains frozen and loaded alongside `rules/starr-rules-v2.json`.
+   - Every adjudication resolves its ruleset via `RulesetConfig.ResolveForAdmissionDate(admissionDate)`:
+     - `admission_date < 2027-01-01` (or missing/unparseable) → **`v1`**
+     - `admission_date >= 2027-01-01` → **`v2`**
+   - Both versions execute concurrently in the same binary with zero feature-flag cutover panic.
+
+2. **Additive, Non-Blocking Migrations (`lock_timeout = '3s'`)**:
+   - `db/002_m7_policy_evolution.sql` starts with `SET lock_timeout = '3s';` so DDL fails fast instead of queueing live API traffic.
+   - All changes are strictly additive/backward-compatible: `effective_from` defaulted to `'2020-01-01'`, `claims.network_hospital` relaxed to nullable (`NULL` = unknown), and `decision_reason` / `claim_type` added as nullable columns.
+
+3. **Decoupled `api` + `worker` with True Graceful Drain**:
+   - `RUN_MODE=api` serves HTTP + SPA with no background workers registered.
+   - `RUN_MODE=worker` runs `ClaimIngestionWorker` and `SoapOutboxWorker` plus `/api/health` only, with `stop_grace_period: 50s` in `compose.yaml`.
+   - Both workers check `stoppingToken.IsCancellationRequested` **only before leasing the next row**. In-flight jobs run under an isolated 40-second grace `CancellationTokenSource` (with `HostOptions.ShutdownTimeout = 45s`). If the grace window expires, `ClaimIngestionWorker` releases the lease without incrementing `attempt_count`.
+
+4. **Shadow Evals (`persist=false`) Before Live Cutover**:
+   - `POST /api/evals/run?dataset=m7_eval_set&forceRuleVersion=v1&persist=false` establishes the **Before** baseline without mutating `claims`, `claim_adjudications`, or `soap_sync_records`.
+   - `POST /api/evals/run?dataset=m7_eval_set&forceRuleVersion=auto&persist=false` verifies the **After** date-routed `v1`+`v2` accuracy against every expected payable, decision, and `claim_type`.
+
+5. **Production Nginx 2-Replica Rolling API Swaps**:
+   - In production behind Nginx/load balancer, run two `RUN_MODE=api` replicas (`api-1`, `api-2`) and separate `RUN_MODE=worker` replicas.
+   - Roll updates one API replica at a time: drain from upstream → restart with new image → wait for `/api/health` `200 OK` → re-enable traffic → repeat for `api-2` → rolling restart `worker` (each drains in-flight work up to 40s before exiting).

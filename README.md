@@ -1,111 +1,100 @@
 # StarrDrishti — AI Claims Copilot for Starr Health
 
-Multi-document health insurance claims adjudication copilot built with **.NET 11**, **PostgreSQL 16**, **React 19 + Vite + Tailwind + `pdf.js`**, and the **Gemini Developer API**, integrating with Starr Health's legacy **SOAP 1.1** core via a transactional outbox.
+StarrDrishti automates multi-document health insurance claim adjudication using **.NET 11**, **React 19 + Vite + Tailwind**, **PostgreSQL 16**, multimodal **Gemini** extraction, a deterministic C# rules engine, 4-signal fraud detection, an Officer Workbench, and a legacy **SOAP 1.1** transactional outbox.
 
 ---
 
-## Quickstart & On-Premises Docker Compose Runbook
+## Quickstart (On-Prem / Docker or Podman Compose)
 
-### 1. Configure Environment
 ```bash
+# 1. Configure environment (fill DB passwords, JWT_SIGNING_KEY, and GEMINI_API_KEY)
 cp .env.example .env
-```
-Edit `.env` and replace all placeholder secrets (e.g. `openssl rand -hex 24`):
-- `POSTGRES_PASSWORD`, `APP_DB_PASSWORD`
-- `JWT_SIGNING_KEY` (32+ characters)
-- `GEMINI_API_KEY`
-- `DEMO_OFFICER_PASSWORD`, `DEMO_SUPERVISOR_PASSWORD`
 
-### 2. Build & Start
-```bash
+# 2. Build & start postgres, one-shot migrator, decoupled api, and worker
 docker compose up --build -d --wait
-```
-The stack brings up:
-1. `postgres` (`postgres:16-alpine`) on an isolated internal network with `db/init/01-roles.sh` creating the least-privilege `starr_app` runtime role.
-2. `migrate` (one-shot `--migrate-only` container using `starr_admin`) applying `db/*.sql` in lexical order and seeding active rulesets and demo accounts.
-3. `app` (`.NET 11` API + bundled React 19 SPA in `wwwroot/`, running as non-root `$APP_UID`) bound to `127.0.0.1:${APP_PORT:-8080}:8080`.
 
-### 3. Verify Health
-```bash
+# 3. Verify health
 curl http://localhost:8080/api/health
 ```
-Expected response:
-```json
-{"status":"ok","db":"up"}
-```
 
-### 4. Demo Logins (Zone 2 Workbench)
-When `ENABLE_DEMO_SEED=true`, two accounts are seeded using the passwords from `.env`:
-| Role | Email | Env Variable |
-|---|---|---|
-| Officer | `officer@starrhealth.in` | `DEMO_OFFICER_PASSWORD` |
-| Supervisor | `supervisor@starrhealth.in` | `DEMO_SUPERVISOR_PASSWORD` |
+- **Officer Workbench UI**: `http://localhost:8080`
+- **Demo Credentials** (when `ENABLE_DEMO_SEED=true`, passwords set in `.env`):
+  - Officer: `officer@starrhealth.in` (`DEMO_OFFICER_PASSWORD`)
+  - Supervisor: `supervisor@starrhealth.in` (`DEMO_SUPERVISOR_PASSWORD`)
 
-### 5. PostgreSQL Backup & Restore (`pg_dump`)
-Backup:
+### Backup & Restore (`pg_dump` / `psql`)
+
 ```bash
-docker exec -t starr-drishti-db pg_dump -U starr_admin -d starr_drishti -F c -f /tmp/starr_drishti.dump
-docker cp starr-drishti-db:/tmp/starr_drishti.dump ./starr_drishti_$(date +%Y%m%d).dump
-```
-Restore:
-```bash
-docker cp ./starr_drishti_YYYYMMDD.dump starr-drishti-db:/tmp/starr_drishti.dump
-docker exec -t starr-drishti-db pg_restore -U starr_admin -d starr_drishti --clean --if-exists /tmp/starr_drishti.dump
+# Backup
+docker compose exec -T postgres pg_dump -U starr_admin starr_drishti > backup_starr_drishti.sql
+
+# Restore
+cat backup_starr_drishti.sql | docker compose exec -T postgres psql -U starr_admin starr_drishti
 ```
 
 ---
 
-## Local Hybrid Development
+## M7 Policy Evolution Eval Suite
 
-Run PostgreSQL in Docker/Podman and the backend + frontend natively:
+Generate the 6 synthetic M7 claim packets (`bill.pdf` + `discharge_summary.pdf` per claim, zero external Python dependencies required) and submit them via the eval hook:
 
-1. **Start PostgreSQL only:**
-   ```bash
-   docker compose up -d postgres
-   # or with Podman:
-   podman compose up -d postgres
-   ```
-2. **Run migrations & start .NET 11 API:**
-   ```bash
-   dotnet run --project src/StarrDrishti.Api -- --migrate-only
-   dotnet run --project src/StarrDrishti.Api
-   ```
-3. **Start Vite dev server:**
-   ```bash
-   cd frontend
-   npm ci
-   npm run dev
-   ```
-4. **Run domain tests:**
-   ```bash
-   dotnet test tests/StarrDrishti.Domain.Tests
-   ```
+```powershell
+# 1. Generate PDFs under evals/m7_pdfs/<CLAIM_ID>/
+python evals/generate_m7_cases.py
+
+# 2. Serve evals/m7_pdfs on localhost:9001 (in a separate terminal)
+python -m http.server 9001 --directory evals/m7_pdfs
+
+# 3. Submit M7_001..M7_006 to the running API
+./evals/m7_load.ps1 -ApiBase "http://localhost:5102" -FileBase "http://localhost:9001"
+```
+
+### Before (`v1`-only) vs. After (Date-Routed `v1`+`v2`) Eval Results
+
+Run shadow evals (`persist=false`) via `POST /api/evals/run` or the **Evals** tab in the Officer Workbench, then record the live metrics below:
+
+| Dataset | Rule Mode | Claims | Decision Acc | Field F1 | Payable MAE (INR) | Exact Match % | Claim Type Match |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `gold_set_20` | Force `v1` (Before baseline) | 20 | _TBD_ | _TBD_ | _TBD_ | _TBD_ | N/A |
+| `gold_set_20` | Auto date-routed (`v1`+`v2`) | 20 | _TBD_ | _TBD_ | _TBD_ | _TBD_ | N/A |
+| `m7_eval_set` | Force `v1` (Before baseline) | 6 | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
+| `m7_eval_set` | Auto date-routed (`v1`+`v2`) | 6 | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
+
+#### Expected M7 Test Cases (`evals/expected/m7_eval_set.json`)
+
+| Claim ID | Policy | Admission → Discharge | Network | Expected Rule | Expected Type | Expected Decision | Expected Payable |
+|---|---|---|---|---|---|---|---:|
+| `M7_001` | `STH2401961` (SMART, 3L) | `2027-01-05` → `2027-01-05` | `true` | `v2` | `daycare` | `partial` | ₹40,000 |
+| `M7_002` | `STH2400074` (SMART, 5L) | `2027-01-10` → `2027-01-11` | `true` | `v2` | `daycare` | `approve` | ₹30,000 |
+| `M7_003` | `STH2402405` (SMART, 10L) | `2027-01-12` → `2027-01-15` | `false` | `v2` | `inpatient` | `partial` | ₹51,000 |
+| `M7_004` | `STH2400962` (SENIOR, 10L) | `2027-01-15` → `2027-01-18` | `false` | `v2` | `inpatient` | `partial` | ₹35,000 |
+| `M7_005` | `STH2400814` (SENIOR, 10L) | `2027-01-18` → `2027-01-18` | `false` | `v2` | `daycare` | `partial` | ₹28,000 |
+| `M7_006` | `STH2400222` (FAMILY, 10L) | `2026-12-31` → `2026-12-31` | `false` | `v1` | `inpatient` | `approve` | ₹30,000 |
 
 ---
 
-## API Endpoint Reference
+## API Reference
 
-### Zone 1 — Evaluation Intake Facade (`ENABLE_EVAL_HOOK=true`)
-| Method | Path | Description |
-|---|---|---|
-| `POST` | `/api/eval/claims` | Submit claim packet (`claim_id`, `policy_number`, `files[]`, optional `network` defaulting to `true`). Returns `202 Accepted` with `status_url`. |
-| `GET` | `/api/eval/claims/{claim_id}` | Poll processing status (`queued\|processing\|ready\|failed`) and structured `result` once ready. |
+### Zone 1 — Evaluation Hook (`ENABLE_EVAL_HOOK=true`)
+- `POST /api/eval/claims` — Enqueues a claim (`claim_id`, `policy_number`, `files`, optional `network: true|false|null`). Returns `202 Accepted`.
+- `GET /api/eval/claims/{claimId}` — Polls processing status. Once `ready`, `result` includes `decision`, `payable_amount`, `fields`, `fraud_flags`, and **`claim_type`** (`"inpatient"` | `"daycare"`).
 
-### Zone 2 — Officer Workbench APIs (JWT-Protected)
-| Method | Path | Description |
-|---|---|---|
-| `POST` | `/api/auth/login` | Issue JWT for `officer` or `supervisor` roles. |
-| `POST` | `/api/claims` | Multipart claim upload (enforces `MAX_UPLOAD_MB`). |
-| `GET` | `/api/claims` | Filterable claim queue with stage, turnaround time, and override metrics. |
-| `GET` | `/api/claims/{id}` | Full claim detail: extracted fields, provenance `(document_id, source_page)`, rule traces, citations, snapshots, fraud evidence, SOAP sync status. |
-| `GET` | `/api/claims/{id}/documents/{docId}/file` | Stream original PDF/JPG/PNG from `/data/files`. |
-| `POST` | `/api/claims/{id}/decision` | Officer approval/override (requires `override_reason`); updates `decision_version`, appends `audit_events`, and enqueues SOAP outbox in one transaction. |
-| `POST` | `/api/claims/{id}/soap-reconcile` | Query legacy SOAP core status and reconcile drift. |
-| `GET` | `/api/claims/{id}/audit` | Retrieve immutable append-only audit log. |
-| `POST` | `/api/evals/run` | Run reproducible gold-set evaluation (`eval_runner` claims never write to SOAP). |
-| `GET` | `/api/evals/runs` | List historical evaluation runs. |
+### Zone 2 — Officer Workbench (JWT Bearer)
+- `POST /api/auth/login` — Issues HS256 JWT (`officer` / `supervisor`).
+- `GET /api/claims` — Filterable queue with `claim_type`, `network_hospital`, `effective_network_hospital`, and `decision_reason`.
+- `GET /api/claims/{id}` — Full detail, document pages, line-item rule traces, fraud evidence, audit trail, snapshots, and SOAP sync record.
+- `PATCH /api/claims/{id}/network` — Sets `{ "network": true | false }`, logs `network_status_updated`, and re-adjudicates.
+- `POST /api/claims/{id}/decision` — Saves officer decision/override and enqueues SOAP outbox sync.
+- `POST /api/claims/{id}/readjudicate` — Status-aware re-adjudication (`ruleVersion`, `forceOverride`, `force`).
+- `POST /api/evals/run` — Runs eval (`dataset=gold_set_20|m7_eval_set`, `forceRuleVersion=auto|v1`, `persist=false|true`).
+- `GET /api/evals/runs` — Lists historical evaluation runs.
 
-### Zone 3 — Health Probe
-| Method | Path | Description |
-|---|---|---|
-| `GET` | `/api/health` | Verifies PostgreSQL connectivity (`SELECT 1`). |
+### Zone 3 — Health
+- `GET /api/health` — Returns service health, `run_mode`, and DB status.
+
+---
+
+## Documentation
+- [ARCHITECTURE.md](ARCHITECTURE.md) — System design, M1–M6 foundations, and M7 zero-breakage rollout.
+- [CHANGELOG.md](CHANGELOG.md) — Policy ruleset and release changelog (`v2.0.0` / M7).
+- [docs/SYSTEM_DESIGN.md](docs/SYSTEM_DESIGN.md) — Detailed technical specification.

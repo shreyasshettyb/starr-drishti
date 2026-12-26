@@ -1,0 +1,71 @@
+%PDF-1.4
+%‚„œ”
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>
+endobj
+4 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+5 0 obj
+<< /Length 1007 >>
+stream
+BT
+/F1 14 Tf
+50 760 Td
+(FINAL HOSPITAL BILL - Apex Care Hospital) Tj
+/F1 10 Tf
+0 -24 Td
+(Hospital: Apex Care Hospital) Tj
+0 -15 Td
+(Bill Number: ACH-2027-0115) Tj
+0 -15 Td
+(Claim ID: M7_004) Tj
+0 -15 Td
+(Policy Number: STH2400962 \(SENIOR, INR 10,00,000\)) Tj
+0 -15 Td
+(Patient Name: Geeta Saxena   Age: 71) Tj
+0 -15 Td
+(Admission Date: 2027-01-15   Discharge Date: 2027-01-18) Tj
+0 -15 Td
+(Room Category: Standard Room) Tj
+0 -15 Td
+(Diagnosis: Pneumonia \(J18.9\)) Tj
+0 -15 Td
+(------------------------------------------------------------------------) Tj
+0 -15 Td
+(ITEMIZED CHARGES) Tj
+0 -15 Td
+(------------------------------------------------------------------------) Tj
+0 -15 Td
+(Room rent \(3 days @ INR 4,000/day\) [room_rent] : INR 12,000) Tj
+0 -15 Td
+(Treatment & Labs [diagnostic] : INR 38,000) Tj
+0 -15 Td
+(Surgical Gloves [non_payable] : INR 2,000) Tj
+0 -15 Td
+(------------------------------------------------------------------------) Tj
+0 -15 Td
+(PRINTED GRAND TOTAL: INR 52,000) Tj
+0 -15 Td
+ET
+endstream
+endobj
+xref
+0 6
+0000000000 65535 f 
+0000000015 00000 n 
+0000000064 00000 n 
+0000000121 00000 n 
+0000000247 00000 n 
+0000000317 00000 n 
+trailer
+<< /Size 6 /Root 1 0 R >>
+startxref
+1376
+%%EOF

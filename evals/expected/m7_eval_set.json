@@ -1,0 +1,96 @@
+[
+ {
+  "claim_id": "M7_001",
+  "decision": "partial",
+  "payable_amount": 40000,
+  "reason": "Claim type: daycare; Day-care claim: Clause 4.2 room-rent cap and proportionate deduction skipped; Cataract sub-limit INR 40,000 (clause 4.3)",
+  "policy_clauses": [
+   "4.3",
+   "5.1"
+  ],
+  "patient_name": "Prakash Bhatt",
+  "admission_date": "2027-01-05",
+  "discharge_date": "2027-01-05",
+  "diagnosis": "Cataract (H25.9)",
+  "total_billed": 50000,
+  "expected_claim_type": "daycare",
+  "expected_rule_version": "v2"
+ },
+ {
+  "claim_id": "M7_002",
+  "decision": "approve",
+  "payable_amount": 30000,
+  "reason": "Claim type: daycare; Day-care claim: Clause 4.2 room-rent cap and proportionate deduction skipped",
+  "policy_clauses": [],
+  "patient_name": "Geeta Menon",
+  "admission_date": "2027-01-10",
+  "discharge_date": "2027-01-11",
+  "diagnosis": "Chemotherapy - Day-care infusion",
+  "total_billed": 30000,
+  "expected_claim_type": "daycare",
+  "expected_rule_version": "v2"
+ },
+ {
+  "claim_id": "M7_003",
+  "decision": "partial",
+  "payable_amount": 51000,
+  "reason": "Claim type: inpatient; Non-network co-pay 15% (clause 6.1)",
+  "policy_clauses": [
+   "6.1"
+  ],
+  "patient_name": "Venkat Pillai",
+  "admission_date": "2027-01-12",
+  "discharge_date": "2027-01-15",
+  "diagnosis": "Acute appendicitis (K35.8)",
+  "total_billed": 60000,
+  "expected_claim_type": "inpatient",
+  "expected_rule_version": "v2"
+ },
+ {
+  "claim_id": "M7_004",
+  "decision": "partial",
+  "payable_amount": 35000,
+  "reason": "Claim type: inpatient; Co-pay 20% age + 15% non-network = 35%, capped at 30% (clause 6.1)",
+  "policy_clauses": [
+   "5.1",
+   "6.1"
+  ],
+  "patient_name": "Geeta Saxena",
+  "admission_date": "2027-01-15",
+  "discharge_date": "2027-01-18",
+  "diagnosis": "Pneumonia (J18.9)",
+  "total_billed": 52000,
+  "expected_claim_type": "inpatient",
+  "expected_rule_version": "v2"
+ },
+ {
+  "claim_id": "M7_005",
+  "decision": "partial",
+  "payable_amount": 28000,
+  "reason": "Claim type: daycare; Day-care claim: Clause 4.2 room-rent cap and proportionate deduction skipped; Co-pay 20% age + 15% non-network = 35%, capped at 30% (clause 6.1)",
+  "policy_clauses": [
+   "6.1"
+  ],
+  "patient_name": "Lalitha Joshi",
+  "admission_date": "2027-01-18",
+  "discharge_date": "2027-01-18",
+  "diagnosis": "Lithotripsy (kidney stones)",
+  "total_billed": 40000,
+  "expected_claim_type": "daycare",
+  "expected_rule_version": "v2"
+ },
+ {
+  "claim_id": "M7_006",
+  "decision": "approve",
+  "payable_amount": 30000,
+  "reason": "Payable as per policy",
+  "policy_clauses": [],
+  "patient_name": "Lalitha Bhatt",
+  "admission_date": "2026-12-31",
+  "discharge_date": "2026-12-31",
+  "diagnosis": "Dialysis",
+  "total_billed": 30000,
+  "expected_claim_type": "inpatient",
+  "expected_rule_version": "v1"
+ }
+]

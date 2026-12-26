@@ -48,26 +48,29 @@ services:
     networks:
       - backend
 
-  app:
+  api:
     image: starr-drishti:local
     build:
       context: .
       dockerfile: Dockerfile
-    container_name: starr-drishti-app
+    container_name: starr-drishti-api
     restart: unless-stopped
     depends_on:
+      postgres:
+        condition: service_healthy
       migrate:
         condition: service_completed_successfully
-    expose:
-      - "8080"
+    ports:
+      - "8080:8080"
     env_file:
       - .env
     environment:
+      RUN_MODE: "api"
       ASPNETCORE_HTTP_PORTS: "8080"
       ASPNETCORE_ENVIRONMENT: "Production"
       ConnectionStrings__Postgres: "Host=postgres;Port=5432;Database=${POSTGRES_DB:-starr_drishti};Username=${APP_DB_USER:-starr_app};Password=${APP_DB_PASSWORD};Maximum Pool Size=15"
-      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:?Set PUBLIC_BASE_URL in .env}
-      ALLOWED_ORIGINS: ${PUBLIC_BASE_URL:?Set PUBLIC_BASE_URL in .env}
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-http://localhost:8080}
+      ALLOWED_ORIGINS: ${PUBLIC_BASE_URL:-http://localhost:8080}
       ENABLE_EVAL_HOOK: ${ENABLE_EVAL_HOOK:-false}
       ACTIVE_RULE_VERSION: ${ACTIVE_RULE_VERSION:-v1}
       MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-25}
@@ -99,24 +102,53 @@ services:
       - backend
       - outbound
 
-  caddy:
-    image: docker.io/library/caddy:2-alpine
-    container_name: starr-drishti-caddy
+  worker:
+    image: starr-drishti:local
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: starr-drishti-worker
     restart: unless-stopped
+    stop_grace_period: 50s
     depends_on:
-      app:
+      postgres:
         condition: service_healthy
-    ports:
-      - "80:80"
-      - "443:443"
-      - "443:443/udp"
+      migrate:
+        condition: service_completed_successfully
+    env_file:
+      - .env
     environment:
-      CADDY_DOMAIN: ${CADDY_DOMAIN:-localhost}
+      RUN_MODE: "worker"
+      ASPNETCORE_HTTP_PORTS: "8080"
+      ASPNETCORE_ENVIRONMENT: "Production"
+      ConnectionStrings__Postgres: "Host=postgres;Port=5432;Database=${POSTGRES_DB:-starr_drishti};Username=${APP_DB_USER:-starr_app};Password=${APP_DB_PASSWORD};Maximum Pool Size=10"
+      ACTIVE_RULE_VERSION: ${ACTIVE_RULE_VERSION:-v1}
+      MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-25}
+      STORAGE_PROVIDER: ${STORAGE_PROVIDER:-Local}
+      LOCAL_STORAGE_PATH: ${LOCAL_STORAGE_PATH:-/data/files}
+      PII_VAULT_ENABLED: ${PII_VAULT_ENABLED:-true}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:?Set GEMINI_API_KEY in .env}
+      GEMINI_PRIMARY_MODEL: ${GEMINI_PRIMARY_MODEL:-gemini-3.5-flash-lite}
+      GEMINI_PRIMARY_THINKING_LEVEL: ${GEMINI_PRIMARY_THINKING_LEVEL:-MINIMAL}
+      GEMINI_FALLBACK_MODEL: ${GEMINI_FALLBACK_MODEL:-gemini-3.1-flash-lite}
+      GEMINI_FALLBACK_THINKING_LEVEL: ${GEMINI_FALLBACK_THINKING_LEVEL:-MINIMAL}
+      GEMINI_RPM_LIMIT: ${GEMINI_RPM_LIMIT:-10}
+      JWT_SIGNING_KEY: ${JWT_SIGNING_KEY:?Set JWT_SIGNING_KEY in .env}
+      JWT_ISSUER: ${JWT_ISSUER:-starr-drishti}
+      JWT_AUDIENCE: ${JWT_AUDIENCE:-starr-workbench}
+      SOAP_ENDPOINT: ${SOAP_ENDPOINT:-https://d1zpa9eaxy19y4.cloudfront.net/core}
+      SOAP_USERNAME: ${SOAP_USERNAME:-sandbox}
+      SOAP_PASSWORD: ${SOAP_PASSWORD:-starr-sandbox}
     volumes:
-      - ./Caddyfile:/etc/caddy/Caddyfile:ro
-      - caddy_data:/data
-      - caddy_config:/config
+      - starr_files:/data/files
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8080/api/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
     networks:
+      - backend
       - outbound
 
 networks:
@@ -128,5 +160,3 @@ volumes:
   starr_pgdata:
   starr_files:
   starr_dpkeys:
-  caddy_data:
-  caddy_config:
