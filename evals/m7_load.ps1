@@ -1,5 +1,5 @@
 param(
-    [string]$ApiBase = "http://localhost:5102",
+    [string]$ApiBase = "https://localhost",
     [string]$FileBase = "http://localhost:9001"
 )
 
