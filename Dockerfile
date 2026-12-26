@@ -9,7 +9,6 @@ RUN npm run build
 # Stage 2: Build & publish .NET 11 backend (non-CPM)
 FROM mcr.microsoft.com/dotnet/sdk:11.0 AS backend-build
 WORKDIR /src
-COPY Directory.Build.props ./
 COPY src/StarrDrishti.Domain/StarrDrishti.Domain.csproj src/StarrDrishti.Domain/
 COPY src/StarrDrishti.Application/StarrDrishti.Application.csproj src/StarrDrishti.Application/
 COPY src/StarrDrishti.Infrastructure/StarrDrishti.Infrastructure.csproj src/StarrDrishti.Infrastructure/

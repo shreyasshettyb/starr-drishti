@@ -3,6 +3,7 @@ using System.Net;
 using System.Security.Claims;
 using System.Text;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.IdentityModel.Tokens;
 using Npgsql;
 using StarrDrishti.Application.Contracts;
@@ -53,9 +54,10 @@ builder.Services.AddHttpClient<IDocumentIntelligenceProvider, GeminiDocumentInte
 
 builder.Services.AddHttpClient(StarrSoapClient.HttpClientName, client =>
 {
-    client.Timeout = TimeSpan.FromSeconds(75);
+    client.Timeout = TimeSpan.FromSeconds(120);
 })
-.AddHttpMessageHandler(() => new SoapResilienceHandler());
+.AddHttpMessageHandler(sp => new SoapResilienceHandler(
+    sp.GetService<ILogger<SoapResilienceHandler>>()));
 
 builder.Services.AddSingleton<ISoapCoreClient, StarrSoapClient>();
 builder.Services.AddSingleton<DeterministicAdjudicationEngine>();
@@ -67,6 +69,7 @@ builder.Services.AddHostedService<ClaimIngestionWorker>();
 builder.Services.AddHostedService<SoapOutboxWorker>();
 
 // JWT Authentication (Zone 2 — Officer Workbench APIs)
+var isMigrateOnly = args.Contains("--migrate-only", StringComparer.OrdinalIgnoreCase);
 var jwtSigningKey = builder.Configuration["JWT_SIGNING_KEY"] ?? string.Empty;
 var jwtIssuer = builder.Configuration["JWT_ISSUER"] ?? "starr-drishti";
 var jwtAudience = builder.Configuration["JWT_AUDIENCE"] ?? "starr-workbench";
@@ -74,7 +77,14 @@ var jwtAudience = builder.Configuration["JWT_AUDIENCE"] ?? "starr-workbench";
 #if !DEBUG
 if (Encoding.UTF8.GetByteCount(jwtSigningKey) < 32)
 {
-    throw new InvalidOperationException("JWT_SIGNING_KEY must be configured and at least 32 bytes in non-DEBUG builds.");
+    if (isMigrateOnly)
+    {
+        jwtSigningKey = "migrate_only_unused_placeholder_key_32bytes";
+    }
+    else
+    {
+        throw new InvalidOperationException("JWT_SIGNING_KEY must be configured and at least 32 bytes in non-DEBUG builds.");
+    }
 }
 #else
 if (Encoding.UTF8.GetByteCount(jwtSigningKey) < 32)
@@ -147,9 +157,16 @@ builder.Services.AddCors(options =>
 
 var app = builder.Build();
 
+var forwardedHeadersOptions = new ForwardedHeadersOptions
+{
+    ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto
+};
+forwardedHeadersOptions.KnownProxies.Clear();
+forwardedHeadersOptions.KnownIPNetworks.Clear();
+app.UseForwardedHeaders(forwardedHeadersOptions);
+
 #if !DEBUG
 app.UseHsts();
-app.UseHttpsRedirection();
 #endif
 
 // Standard security headers
@@ -340,16 +357,29 @@ app.MapPost("/api/claims/{id:guid}/readjudicate", async (
     EvalRunnerService evalRunner,
     string? ruleVersion,
     bool? forceOverride,
+    bool? force,
     CancellationToken ct) =>
 {
     try
     {
-        var result = await evalRunner.ReAdjudicateClaimAsync(id, ruleVersion, forceOverride ?? false, ct);
-        return Results.Ok(result);
+        var result = await evalRunner.ReAdjudicateClaimAsync(
+            id,
+            ruleVersion,
+            forceOverride ?? false,
+            force ?? false,
+            allowRequeue: true,
+            ct);
+        return result.Requeued
+            ? Results.Accepted($"/api/claims/{id}", result)
+            : Results.Ok(result);
     }
     catch (KeyNotFoundException ex)
     {
         return Results.NotFound(new { error = ex.Message });
+    }
+    catch (ReAdjudicateConflictException ex)
+    {
+        return Results.Conflict(new { error = ex.Message });
     }
 })
 .RequireAuthorization("OfficerOrAdmin");

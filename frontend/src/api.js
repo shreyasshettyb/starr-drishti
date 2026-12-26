@@ -138,10 +138,11 @@ export async function listEvalRuns(limit = 20) {
   return res.json();
 }
 
-export async function readjudicateClaim(id, { ruleVersion, forceOverride } = {}) {
+export async function readjudicateClaim(id, { ruleVersion, forceOverride, force } = {}) {
   const params = new URLSearchParams();
   if (ruleVersion) params.set('ruleVersion', ruleVersion);
   if (forceOverride) params.set('forceOverride', 'true');
+  if (force) params.set('force', 'true');
   const qs = params.toString();
   const res = await apiFetch(`/api/claims/${id}/readjudicate${qs ? `?${qs}` : ''}`, {
     method: 'POST',

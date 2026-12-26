@@ -128,7 +128,8 @@ Mapped only when `ENABLE_EVAL_HOOK=true` (defaults to `false`). Protected by per
 * `POST /api/claims/{id}/decision` — Officer approval or override with mandatory `override_reason`; increments `decision_version`, appends `audit_events`, writes a `claim_adjudications` snapshot, and enqueues a `soap_sync_records` outbox item in a single transaction.
 * `POST /api/claims/{id}/soap-reconcile` — Queries SOAP core status and reconciles drift.
 * `GET /api/claims/{id}/audit` — Returns the immutable append-only audit log.
-* `POST /api/evals/run` & `GET /api/evals/runs` — Executes and retrieves reproducible gold-set evaluation runs (`eval_runner` claims never emit outbound SOAP `SubmitClaimDecision` writes).
+* `POST /api/claims/{id}/readjudicate` — Status-aware re-adjudication (query params: `ruleVersion`, `forceOverride`, `force`): re-queues from the beginning with `202 Accepted` (and a `claim_requeued` audit event) when `status` is `failed` or `force=true` (blocked with `409 Conflict` if `processing` or if `force=true` after manual officer intervention); otherwise synchronously recalculates deterministic fraud and adjudication from persisted `policy_snapshot` and `extracted_fields` (`200 OK`, skipping manual overrides unless `forceOverride=true`).
+* `POST /api/evals/run` & `GET /api/evals/runs` — Executes and retrieves reproducible gold-set evaluation runs (internally calls `ReAdjudicateClaimAsync` with `allowRequeue: false` so eval runs stay synchronous; `eval_runner` claims never emit outbound SOAP `SubmitClaimDecision` writes).
 
 ### Zone 3 — Health Probe
 * `GET /api/health` — Verifies PostgreSQL connectivity (`SELECT 1`) and returns `{"status": "ok", "db": "up"}`.

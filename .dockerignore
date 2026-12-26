@@ -1,0 +1,24 @@
+# Git & IDE
+.git
+.gitignore
+.vs
+.vscode
+.idea
+
+# Secrets & local env
+.env
+.env.*
+*.user
+*.suo
+
+# .NET build artifacts (must not overwrite container restore obj/)
+**/bin
+**/obj
+
+# Frontend build artifacts & dependencies
+frontend/node_modules
+frontend/dist
+
+# Logs & temp
+*.log
+TestResults

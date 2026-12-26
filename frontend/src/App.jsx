@@ -522,13 +522,15 @@ function ClaimDetailView({ claimId, onBack }) {
     }
   }
 
-  async function handleReadjudicate() {
+  async function handleReadjudicate(options = {}) {
     setError('');
     setSaveMsg('');
     setReadjudicating(true);
     try {
-      const res = await readjudicateClaim(claimId);
-      if (res.updated) {
+      const res = await readjudicateClaim(claimId, options);
+      if (res.requeued) {
+        setSaveMsg(res.reason || 'Re-queued for reprocessing from the beginning.');
+      } else if (res.updated) {
         setSaveMsg(`Re-adjudicated to v${res.decision_version}: ${res.decision} (${fmtMoney(res.payable_amount)}).`);
       } else {
         setSaveMsg(res.reason || 'No changes detected.');
@@ -594,11 +596,21 @@ function ClaimDetailView({ claimId, onBack }) {
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            onClick={handleReadjudicate}
-            disabled={readjudicating}
-            className="rounded-lg border border-sky-600 bg-white px-3 py-1 text-xs font-medium text-sky-700 hover:bg-sky-50 disabled:opacity-50"
+            onClick={() => handleReadjudicate()}
+            disabled={readjudicating || claim.status === 'processing'}
+            className={
+              claim.status === 'failed'
+                ? 'rounded-lg border border-amber-600 bg-white px-3 py-1 text-xs font-medium text-amber-700 hover:bg-amber-50 disabled:opacity-50'
+                : 'rounded-lg border border-sky-600 bg-white px-3 py-1 text-xs font-medium text-sky-700 hover:bg-sky-50 disabled:opacity-50'
+            }
           >
-            {readjudicating ? 'Re-adjudicating…' : 'Re-adjudicate'}
+            {readjudicating
+              ? (claim.status === 'failed' ? 'Retrying…' : 'Re-adjudicating…')
+              : claim.status === 'processing'
+                ? 'Processing…'
+                : claim.status === 'failed'
+                  ? 'Retry'
+                  : 'Re-adjudicate'}
           </button>
           <Badge tone={claim.status === 'ready' ? 'green' : claim.status === 'failed' ? 'red' : 'blue'}>{claim.status}</Badge>
           {claim.decision && <Badge tone={decisionTone(claim.decision)}>{claim.decision}</Badge>}

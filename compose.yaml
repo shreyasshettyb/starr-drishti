@@ -21,6 +21,7 @@ services:
       - backend
 
   migrate:
+    image: starr-drishti:local
     build:
       context: .
       dockerfile: Dockerfile
@@ -30,7 +31,10 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+    env_file:
+      - .env
     environment:
+      ASPNETCORE_ENVIRONMENT: "Production"
       ConnectionStrings__Postgres: "Host=postgres;Port=5432;Database=${POSTGRES_DB:-starr_drishti};Username=${POSTGRES_USER:-starr_admin};Password=${POSTGRES_PASSWORD};Maximum Pool Size=5"
       ACTIVE_RULE_VERSION: ${ACTIVE_RULE_VERSION:-v1}
       ENABLE_DEMO_SEED: ${ENABLE_DEMO_SEED:-true}
@@ -38,10 +42,14 @@ services:
       DEMO_OFFICER_PASSWORD: ${DEMO_OFFICER_PASSWORD:?Set DEMO_OFFICER_PASSWORD in .env}
       DEMO_SUPERVISOR_EMAIL: ${DEMO_SUPERVISOR_EMAIL:-supervisor@starrhealth.in}
       DEMO_SUPERVISOR_PASSWORD: ${DEMO_SUPERVISOR_PASSWORD:?Set DEMO_SUPERVISOR_PASSWORD in .env}
+      JWT_SIGNING_KEY: ${JWT_SIGNING_KEY:?Set JWT_SIGNING_KEY in .env}
+      JWT_ISSUER: ${JWT_ISSUER:-starr-drishti}
+      JWT_AUDIENCE: ${JWT_AUDIENCE:-starr-workbench}
     networks:
       - backend
 
   app:
+    image: starr-drishti:local
     build:
       context: .
       dockerfile: Dockerfile
@@ -50,18 +58,21 @@ services:
     depends_on:
       migrate:
         condition: service_completed_successfully
-    ports:
-      - "127.0.0.1:${APP_PORT:-8080}:8080"
+    expose:
+      - "8080"
+    env_file:
+      - .env
     environment:
       ASPNETCORE_HTTP_PORTS: "8080"
       ASPNETCORE_ENVIRONMENT: "Production"
       ConnectionStrings__Postgres: "Host=postgres;Port=5432;Database=${POSTGRES_DB:-starr_drishti};Username=${APP_DB_USER:-starr_app};Password=${APP_DB_PASSWORD};Maximum Pool Size=15"
       PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:?Set PUBLIC_BASE_URL in .env}
+      ALLOWED_ORIGINS: ${PUBLIC_BASE_URL:?Set PUBLIC_BASE_URL in .env}
       ENABLE_EVAL_HOOK: ${ENABLE_EVAL_HOOK:-false}
       ACTIVE_RULE_VERSION: ${ACTIVE_RULE_VERSION:-v1}
       MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-25}
-      STORAGE_PROVIDER: Local
-      LOCAL_STORAGE_PATH: /data/files
+      STORAGE_PROVIDER: ${STORAGE_PROVIDER:-Local}
+      LOCAL_STORAGE_PATH: ${LOCAL_STORAGE_PATH:-/data/files}
       PII_VAULT_ENABLED: ${PII_VAULT_ENABLED:-true}
       GEMINI_API_KEY: ${GEMINI_API_KEY:?Set GEMINI_API_KEY in .env}
       GEMINI_PRIMARY_MODEL: ${GEMINI_PRIMARY_MODEL:-gemini-3.5-flash-lite}
@@ -77,6 +88,7 @@ services:
       SOAP_PASSWORD: ${SOAP_PASSWORD:-starr-sandbox}
     volumes:
       - starr_files:/data/files
+      - starr_dpkeys:/home/app/.aspnet/DataProtection-Keys
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://localhost:8080/api/health || exit 1"]
       interval: 10s
@@ -87,6 +99,26 @@ services:
       - backend
       - outbound
 
+  caddy:
+    image: docker.io/library/caddy:2-alpine
+    container_name: starr-drishti-caddy
+    restart: unless-stopped
+    depends_on:
+      app:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      CADDY_DOMAIN: ${CADDY_DOMAIN:-localhost}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      - outbound
+
 networks:
   backend:
     internal: true
@@ -95,3 +127,6 @@ networks:
 volumes:
   starr_pgdata:
   starr_files:
+  starr_dpkeys:
+  caddy_data:
+  caddy_config:

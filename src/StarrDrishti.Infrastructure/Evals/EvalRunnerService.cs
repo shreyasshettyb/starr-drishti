@@ -57,6 +57,8 @@ public sealed record EvalClaimComparison(
     [property: JsonPropertyName("fields_matched")] int FieldsMatched,
     [property: JsonPropertyName("fields_total")] int FieldsTotal);
 
+public sealed class ReAdjudicateConflictException(string message) : Exception(message);
+
 public sealed record ReAdjudicateResult(
     [property: JsonPropertyName("claim_id")] Guid ClaimId,
     [property: JsonPropertyName("external_claim_id")] string ExternalClaimId,
@@ -71,7 +73,9 @@ public sealed record ReAdjudicateResult(
     [property: JsonPropertyName("payable_amount")] decimal? PayableAmount,
     [property: JsonPropertyName("previous_fraud_flags")] IReadOnlyList<string> PreviousFraudFlags,
     [property: JsonPropertyName("fraud_flags")] IReadOnlyList<string> FraudFlags,
-    [property: JsonPropertyName("rule_version")] string RuleVersion);
+    [property: JsonPropertyName("rule_version")] string RuleVersion,
+    [property: JsonPropertyName("mode")] string Mode = "recalculated",
+    [property: JsonPropertyName("requeued")] bool Requeued = false);
 
 public sealed class EvalRunnerService
 {
@@ -138,7 +142,7 @@ public sealed class EvalRunnerService
 
             foreach (var claimDbId in claimDbIds)
             {
-                await ReAdjudicateClaimAsync(claimDbId, activeRuleVersion, forceOverride: false, ct);
+                await ReAdjudicateClaimAsync(claimDbId, activeRuleVersion, forceOverride: false, force: false, allowRequeue: false, ct);
             }
         }
 
@@ -289,6 +293,8 @@ public sealed class EvalRunnerService
         Guid claimId,
         string? ruleVersion = null,
         bool forceOverride = false,
+        bool force = false,
+        bool allowRequeue = true,
         CancellationToken ct = default)
     {
         var activeRuleVersion = string.IsNullOrWhiteSpace(ruleVersion)
@@ -301,6 +307,7 @@ public sealed class EvalRunnerService
         await using var tx = await conn.BeginTransactionAsync(ct);
 
         string externalClaimId;
+        string currentStatus;
         int currentVersion;
         string prevRuleVersion;
         string? prevDecision;
@@ -313,13 +320,14 @@ public sealed class EvalRunnerService
         string claimType;
         string? fraudEvidenceJson;
         string? overrideReason;
+        Guid? reviewedByUserId;
 
         await using (var cmd = new NpgsqlCommand("""
-            SELECT external_claim_id, decision_version, rule_version, decision,
+            SELECT external_claim_id, status, decision_version, rule_version, decision,
                    billed_amount, payable_amount, fraud_flags,
                    extracted_fields::text, policy_snapshot::text,
                    network_hospital, claim_type, fraud_evidence::text,
-                   override_reason
+                   override_reason, reviewed_by_user_id
             FROM claims
             WHERE id = @id
             FOR UPDATE;
@@ -331,18 +339,20 @@ public sealed class EvalRunnerService
                 throw new KeyNotFoundException($"Claim '{claimId}' not found.");
 
             externalClaimId = r.GetString(0);
-            currentVersion = r.GetInt32(1);
-            prevRuleVersion = r.GetString(2);
-            prevDecision = r.IsDBNull(3) ? null : r.GetString(3);
-            prevBilled = r.IsDBNull(4) ? (decimal?)null : r.GetDecimal(4);
-            prevPayable = r.IsDBNull(5) ? (decimal?)null : r.GetDecimal(5);
-            prevFraudFlags = r.IsDBNull(6) ? [] : r.GetFieldValue<string[]>(6);
-            extractedJson = r.IsDBNull(7) ? "{}" : r.GetString(7);
-            policyJson = r.IsDBNull(8) ? null : r.GetString(8);
-            networkHospital = !r.IsDBNull(9) && r.GetBoolean(9);
-            claimType = r.IsDBNull(10) ? "inpatient" : r.GetString(10);
-            fraudEvidenceJson = r.IsDBNull(11) ? null : r.GetString(11);
-            overrideReason = r.IsDBNull(12) ? null : r.GetString(12);
+            currentStatus = r.GetString(1);
+            currentVersion = r.GetInt32(2);
+            prevRuleVersion = r.GetString(3);
+            prevDecision = r.IsDBNull(4) ? null : r.GetString(4);
+            prevBilled = r.IsDBNull(5) ? (decimal?)null : r.GetDecimal(5);
+            prevPayable = r.IsDBNull(6) ? (decimal?)null : r.GetDecimal(6);
+            prevFraudFlags = r.IsDBNull(7) ? [] : r.GetFieldValue<string[]>(7);
+            extractedJson = r.IsDBNull(8) ? "{}" : r.GetString(8);
+            policyJson = r.IsDBNull(9) ? null : r.GetString(9);
+            networkHospital = !r.IsDBNull(10) && r.GetBoolean(10);
+            claimType = r.IsDBNull(11) ? "inpatient" : r.GetString(11);
+            fraudEvidenceJson = r.IsDBNull(12) ? null : r.GetString(12);
+            overrideReason = r.IsDBNull(13) ? null : r.GetString(13);
+            reviewedByUserId = r.IsDBNull(14) ? null : r.GetGuid(14);
         }
 
         Guid? latestCreatedBy = null;
@@ -360,7 +370,107 @@ public sealed class EvalRunnerService
                 latestCreatedBy = g;
         }
 
-        var isManualOverride = latestCreatedBy.HasValue || !string.IsNullOrWhiteSpace(overrideReason);
+        var isManualOverride = latestCreatedBy.HasValue
+                               || reviewedByUserId.HasValue
+                               || !string.IsNullOrWhiteSpace(overrideReason);
+
+        if (string.Equals(currentStatus, "processing", StringComparison.OrdinalIgnoreCase))
+        {
+            if (allowRequeue)
+                throw new ReAdjudicateConflictException("Claim is currently processing; wait for it to finish before retrying.");
+
+            await tx.CommitAsync(ct);
+            return new ReAdjudicateResult(
+                ClaimId: claimId,
+                ExternalClaimId: externalClaimId,
+                Updated: false,
+                SkippedManualOverride: false,
+                Reason: "Skipped: claim is currently processing.",
+                PreviousDecisionVersion: currentVersion,
+                DecisionVersion: currentVersion,
+                PreviousDecision: prevDecision,
+                Decision: prevDecision,
+                PreviousPayable: prevPayable,
+                PayableAmount: prevPayable,
+                PreviousFraudFlags: prevFraudFlags,
+                FraudFlags: prevFraudFlags,
+                RuleVersion: prevRuleVersion,
+                Mode: "skipped",
+                Requeued: false);
+        }
+
+        var shouldRequeueFromStart = allowRequeue &&
+            (force || string.Equals(currentStatus, "failed", StringComparison.OrdinalIgnoreCase));
+
+        if (shouldRequeueFromStart)
+        {
+            if (force && isManualOverride)
+                throw new ReAdjudicateConflictException("Cannot force full reprocessing after manual officer intervention.");
+
+            await using (var cmd = new NpgsqlCommand("""
+                UPDATE claims
+                SET status = 'queued',
+                    stage = 'queued',
+                    rule_version = @ruleVersion,
+                    attempt_count = 0,
+                    next_attempt_at = now(),
+                    locked_by = NULL,
+                    locked_until = NULL,
+                    lease_token = NULL,
+                    error_message = NULL,
+                    last_error_category = NULL,
+                    failed_at = NULL,
+                    policy_snapshot = '{}'::jsonb,
+                    extracted_fields = '{}'::jsonb
+                WHERE id = @id;
+                """, conn, tx))
+            {
+                cmd.Parameters.AddWithValue("id", claimId);
+                cmd.Parameters.AddWithValue("ruleVersion", activeRuleVersion);
+                await cmd.ExecuteNonQueryAsync(ct);
+            }
+
+            var requeueReason = force ? "force" : "failed_retry";
+            var requeuePayload = JsonSerializer.Serialize(new
+            {
+                reason = requeueReason,
+                previous_status = currentStatus,
+                rule_version = activeRuleVersion,
+                force
+            });
+
+            await using (var cmd = new NpgsqlCommand("""
+                INSERT INTO audit_events (claim_id, actor_type, actor_label, event_type, payload_json)
+                VALUES (@id, 'system', 'readjudication', 'claim_requeued', @payload::jsonb);
+                """, conn, tx))
+            {
+                cmd.Parameters.AddWithValue("id", claimId);
+                cmd.Parameters.AddWithValue("payload", requeuePayload);
+                await cmd.ExecuteNonQueryAsync(ct);
+            }
+
+            await tx.CommitAsync(ct);
+            return new ReAdjudicateResult(
+                ClaimId: claimId,
+                ExternalClaimId: externalClaimId,
+                Updated: true,
+                SkippedManualOverride: false,
+                Reason: force
+                    ? "Re-queued for full reprocessing from the beginning (forced)."
+                    : "Failed claim re-queued for reprocessing from the beginning.",
+                PreviousDecisionVersion: currentVersion,
+                DecisionVersion: currentVersion,
+                PreviousDecision: prevDecision,
+                Decision: prevDecision,
+                PreviousPayable: prevPayable,
+                PayableAmount: prevPayable,
+                PreviousFraudFlags: prevFraudFlags,
+                FraudFlags: prevFraudFlags,
+                RuleVersion: activeRuleVersion,
+                Mode: "queued",
+                Requeued: true);
+        }
+
         if (isManualOverride && !forceOverride)
         {
             await tx.CommitAsync(ct);
@@ -378,7 +488,9 @@ public sealed class EvalRunnerService
                 PayableAmount: prevPayable,
                 PreviousFraudFlags: prevFraudFlags,
                 FraudFlags: prevFraudFlags,
-                RuleVersion: prevRuleVersion);
+                RuleVersion: prevRuleVersion,
+                Mode: "skipped",
+                Requeued: false);
         }
 
         var evalOutcome = EvaluateInMemory(claimId, extractedJson, policyJson, networkHospital, claimType, fraudEvidenceJson, rules);
@@ -399,7 +511,9 @@ public sealed class EvalRunnerService
                 PayableAmount: prevPayable,
                 PreviousFraudFlags: prevFraudFlags,
                 FraudFlags: prevFraudFlags,
-                RuleVersion: prevRuleVersion);
+                RuleVersion: prevRuleVersion,
+                Mode: "skipped",
+                Requeued: false);
         }
 
         var (fraudResult, adjResult) = evalOutcome.Value;
