@@ -285,8 +285,20 @@ app.MapPost("/api/auth/login", async (
 app.MapGet("/api/health", async (NpgsqlDataSource ds, CancellationToken ct) =>
 {
     await using var conn = await ds.OpenConnectionAsync(ct);
-    await using var cmd = new NpgsqlCommand("SELECT 1;", conn);
-    await cmd.ExecuteScalarAsync(ct);
+    var loadedRulesets = new List<object>();
+    await using (var cmd = new NpgsqlCommand(
+        "SELECT version, effective_from FROM policy_rulesets ORDER BY effective_from ASC, version ASC;", conn))
+    await using (var reader = await cmd.ExecuteReaderAsync(ct))
+    {
+        while (await reader.ReadAsync(ct))
+        {
+            loadedRulesets.Add(new
+            {
+                version = reader.GetString(0),
+                effective_from = reader.GetFieldValue<DateOnly>(1).ToString("yyyy-MM-dd")
+            });
+        }
+    }
 
     return Results.Ok(new
     {
@@ -294,6 +306,8 @@ app.MapGet("/api/health", async (NpgsqlDataSource ds, CancellationToken ct) =>
         service = "StarrDrishti",
         run_mode = runMode,
         rule_version = activeRuleVersion,
+        rule_routing = "admission_date",
+        rule_versions = loadedRulesets,
         eval_hook_enabled = evalHookEnabled,
         timestamp = DateTimeOffset.UtcNow
     });
