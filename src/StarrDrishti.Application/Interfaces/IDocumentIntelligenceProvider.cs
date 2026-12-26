@@ -65,10 +65,29 @@ public sealed record ClaimExtractionResult(
     [property: JsonPropertyName("tokens_out")] int TokensOut = 0,
     [property: JsonPropertyName("cache_hit")] bool CacheHit = false);
 
+public sealed record ClaimChatTurn(
+    [property: JsonPropertyName("role")] string Role,
+    [property: JsonPropertyName("content")] string Content);
+
+public sealed record ClaimChatCompletionRequest(
+    string SystemInstruction,
+    string ContextPrompt,
+    IReadOnlyList<ClaimChatTurn> History);
+
+public sealed record ClaimChatCompletionResult(
+    string RawJson,
+    int TokensIn,
+    int TokensOut,
+    string ModelName);
+
 public interface IDocumentIntelligenceProvider
 {
     Task<ClaimExtractionResult> ExtractClaimAsync(
         Guid claimId,
         IReadOnlyList<ClaimDocumentInput> documents,
+        CancellationToken ct = default);
+
+    Task<ClaimChatCompletionResult> ChatWithClaimAsync(
+        ClaimChatCompletionRequest request,
         CancellationToken ct = default);
 }

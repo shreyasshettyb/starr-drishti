@@ -1,0 +1,63 @@
+{
+  "version": "1.0",
+  "description": "Concise Starr Health policy clause reference for grounded officer copilot explanations.",
+  "clauses": [
+    {
+      "clause": "Clause 2.4",
+      "title": "Cataract Sub-Limit",
+      "rule_version": "all",
+      "plans": ["SMART", "FAMILY", "SENIOR"],
+      "effective_from": "2020-01-01",
+      "summary": "Cataract surgery is subject to per-eye/plan sub-limits: SMART INR 40,000, FAMILY INR 35,000, SENIOR INR 30,000. Amounts above the applicable sub-limit after non-payable deductions are disallowed."
+    },
+    {
+      "clause": "Clause 2.5",
+      "title": "M7 Day-Care 24-Hour Hospitalization Waiver",
+      "rule_version": "v2",
+      "plans": ["SMART", "FAMILY", "SENIOR"],
+      "effective_from": "2027-01-01",
+      "summary": "Effective 2027-01-01 (v2), eligible day-care procedures (cataract, dialysis, chemotherapy, lithotripsy, tonsillectomy, endoscopy/endoscopic) are covered without the 24-hour inpatient hospitalization requirement."
+    },
+    {
+      "clause": "Clause 3.1",
+      "title": "Waiting Periods",
+      "rule_version": "all",
+      "plans": ["SMART", "FAMILY", "SENIOR"],
+      "effective_from": "2020-01-01",
+      "summary": "An initial 30-day waiting period applies to illnesses (accidents are exempt). Specific listed diseases (including cataract, hernia, piles, sinusitis, gallbladder/cholecystectomy, kidney stone, hysterectomy, joint replacement, and benign prostatic conditions) carry a 24-month waiting period from policy inception."
+    },
+    {
+      "clause": "Clause 4.2",
+      "title": "Room Rent Cap & Proportionate Deduction",
+      "rule_version": "all",
+      "plans": ["SMART", "FAMILY", "SENIOR"],
+      "effective_from": "2020-01-01",
+      "summary": "Room rent caps apply per day: SMART 1% of Sum Insured (ICU 2%), FAMILY INR 6,000 (ICU INR 12,000), SENIOR INR 5,000 (ICU INR 10,000). Exceeding the cap triggers proportionate deduction on associated medical charges (room_rent, nursing, doctor, surgeon, anaesthetist, ot).",
+      "v2_note": "Under v2 (effective 2027-01-01), room-rent caps and proportionate deductions are waived for eligible day-care procedures."
+    },
+    {
+      "clause": "Clause 4.3",
+      "title": "Age-Based Co-Pay",
+      "rule_version": "all",
+      "plans": ["SMART", "FAMILY", "SENIOR"],
+      "effective_from": "2020-01-01",
+      "summary": "SMART applies a 10% co-pay when the insured age is 61 or older. SENIOR applies a 20% base co-pay across all ages. FAMILY has no age-based co-pay."
+    },
+    {
+      "clause": "Clause 4.5",
+      "title": "M7 Non-Network Hospital Co-Pay",
+      "rule_version": "v2",
+      "plans": ["SMART", "FAMILY", "SENIOR"],
+      "effective_from": "2027-01-01",
+      "summary": "Effective 2027-01-01 (v2), claims treated at non-network hospitals incur a 15% co-pay stacked additively with any applicable age-based co-pay, capped at 30% total co-pay."
+    },
+    {
+      "clause": "Clause 5.1",
+      "title": "Non-Payable Consumables & Administrative Items",
+      "rule_version": "all",
+      "plans": ["SMART", "FAMILY", "SENIOR"],
+      "effective_from": "2020-01-01",
+      "summary": "Consumables and administrative items (such as gloves, masks, gowns, cotton, sanitizer, toiletries, diapers, admission/registration/admin fees, attendant charges, and food/diet) are non-payable and deducted before proportionate calculation and co-pay."
+    }
+  ]
+}

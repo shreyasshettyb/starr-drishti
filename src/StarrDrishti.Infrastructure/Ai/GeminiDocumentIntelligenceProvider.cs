@@ -130,6 +130,125 @@ public sealed class GeminiDocumentIntelligenceProvider : IDocumentIntelligencePr
         return result;
     }
 
+    public async Task<ClaimChatCompletionResult> ChatWithClaimAsync(
+        ClaimChatCompletionRequest request,
+        CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(_options.ApiKey))
+            throw new InvalidOperationException("GEMINI_API_KEY is not configured.");
+
+        try
+        {
+            return await CallGeminiChatAsync(request, _options.PrimaryModel, ct);
+        }
+        catch (GeminiTransientException ex)
+        {
+            _logger.LogWarning(
+                ex,
+                "Primary Gemini model {Primary} returned {StatusCode} for officer chat; falling back to {Fallback}.",
+                _options.PrimaryModel, (int?)ex.StatusCode, _options.FallbackModel);
+
+            try
+            {
+                return await CallGeminiChatAsync(request, _options.FallbackModel, ct);
+            }
+            catch (GeminiTransientException fallbackEx) when (fallbackEx.StatusCode == HttpStatusCode.TooManyRequests)
+            {
+                throw new GeminiRateLimitException(
+                    fallbackEx.RetryAfter ?? TimeSpan.FromSeconds(45),
+                    $"Both {_options.PrimaryModel} and {_options.FallbackModel} returned rate limits for officer chat: {fallbackEx.Message}");
+            }
+        }
+    }
+
+    private async Task<ClaimChatCompletionResult> CallGeminiChatAsync(
+        ClaimChatCompletionRequest chatRequest,
+        string model,
+        CancellationToken ct)
+    {
+        await _rateLimiter.WaitAsync(ct);
+
+        var contents = new List<object>();
+        foreach (var turn in chatRequest.History.TakeLast(6))
+        {
+            var role = string.Equals(turn.Role, "model", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(turn.Role, "assistant", StringComparison.OrdinalIgnoreCase)
+                ? "model"
+                : "user";
+            contents.Add(new
+            {
+                role,
+                parts = new[] { new { text = turn.Content } }
+            });
+        }
+
+        contents.Add(new
+        {
+            role = "user",
+            parts = new[] { new { text = chatRequest.ContextPrompt } }
+        });
+
+        var payload = new
+        {
+            systemInstruction = new
+            {
+                parts = new[] { new { text = chatRequest.SystemInstruction } }
+            },
+            contents,
+            generationConfig = new
+            {
+                responseMimeType = "application/json",
+                temperature = 0.1
+            }
+        };
+
+        var url = $"{_options.BaseUrl.TrimEnd('/')}/models/{Uri.EscapeDataString(model)}:generateContent?key={Uri.EscapeDataString(_options.ApiKey)}";
+        using var httpRequest = new HttpRequestMessage(HttpMethod.Post, url)
+        {
+            Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json")
+        };
+
+        using var response = await _httpClient.SendAsync(httpRequest, ct);
+        var responseBody = await response.Content.ReadAsStringAsync(ct);
+
+        if (response.StatusCode == HttpStatusCode.TooManyRequests || (int)response.StatusCode >= 500)
+        {
+            var retryAfter = ParseRetryAfter(response, responseBody);
+            throw new GeminiTransientException(
+                response.StatusCode,
+                retryAfter,
+                $"Gemini API {model} chat failed with {(int)response.StatusCode}: {Truncate(responseBody, 400)}");
+        }
+
+        if (!response.IsSuccessStatusCode)
+        {
+            throw new InvalidOperationException(
+                $"Gemini API {model} chat failed with {(int)response.StatusCode}: {Truncate(responseBody, 400)}");
+        }
+
+        using var docJson = JsonDocument.Parse(responseBody);
+        var root = docJson.RootElement;
+
+        var tokensIn = root.TryGetProperty("usageMetadata", out var usage) && usage.TryGetProperty("promptTokenCount", out var p)
+            ? p.GetInt32()
+            : 0;
+        var tokensOut = root.TryGetProperty("usageMetadata", out var usage2) && usage2.TryGetProperty("candidatesTokenCount", out var c)
+            ? c.GetInt32()
+            : 0;
+
+        var text = root.GetProperty("candidates")[0]
+            .GetProperty("content")
+            .GetProperty("parts")[0]
+            .GetProperty("text")
+            .GetString() ?? "{}";
+
+        return new ClaimChatCompletionResult(
+            RawJson: StripMarkdownFences(text),
+            TokensIn: tokensIn,
+            TokensOut: tokensOut,
+            ModelName: model);
+    }
+
     private async Task<ClaimExtractionResult> ExtractChunkWithFallbackAsync(
         Guid claimId,
         IReadOnlyList<ClaimDocumentInput> chunk,

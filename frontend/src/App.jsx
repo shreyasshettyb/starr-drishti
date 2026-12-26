@@ -1,5 +1,6 @@
 import { Fragment, useEffect, useState, useCallback } from 'react';
 import {
+  askClaimCopilot,
   clearAuth,
   fetchDocumentBlob,
   getClaimDetail,
@@ -499,6 +500,19 @@ function ClaimDetailView({ claimId, onBack }) {
   const [readjudicating, setReadjudicating] = useState(false);
   const [updatingNetwork, setUpdatingNetwork] = useState(false);
 
+  const [copilotOpen, setCopilotOpen] = useState(false);
+  const [chatMessages, setChatMessages] = useState([]);
+  const [chatInput, setChatInput] = useState('');
+  const [chatBusy, setChatBusy] = useState(false);
+  const [chatError, setChatError] = useState('');
+
+  useEffect(() => {
+    setChatMessages([]);
+    setChatInput('');
+    setChatError('');
+    setChatBusy(false);
+  }, [claimId]);
+
   const load = useCallback(async () => {
     setError('');
     try {
@@ -684,6 +698,41 @@ function ClaimDetailView({ claimId, onBack }) {
     if (!match) return;
     setSelectedDocId(match.id);
     setTargetPage(li.source_page || 1);
+  }
+
+  async function handleSendChat(rawText) {
+    const text = String(rawText ?? chatInput).trim();
+    if (!text || chatBusy) return;
+    setChatError('');
+    const historyPayload = chatMessages.slice(-6).map((m) => ({
+      role: m.role === 'assistant' ? 'assistant' : 'user',
+      content: m.text,
+    }));
+    const nextUserMsg = { id: `u-${Date.now()}`, role: 'user', text };
+    setChatMessages((prev) => [...prev, nextUserMsg]);
+    setChatInput('');
+    setChatBusy(true);
+    try {
+      const reply = await askClaimCopilot(claimId, text, historyPayload);
+      setChatMessages((prev) => [
+        ...prev,
+        {
+          id: `a-${Date.now()}`,
+          role: 'assistant',
+          text: reply.answer,
+          document_citations: Array.isArray(reply.document_citations) ? reply.document_citations : [],
+          policy_citations: Array.isArray(reply.policy_citations) ? reply.policy_citations : [],
+          tokens_in: reply.tokens_in ?? 0,
+          tokens_out: reply.tokens_out ?? 0,
+          estimated_cost_inr: reply.estimated_cost_inr ?? 0,
+          model: reply.model,
+        },
+      ]);
+    } catch (err) {
+      setChatError(err.message || 'Copilot is temporarily unavailable.');
+    } finally {
+      setChatBusy(false);
+    }
   }
 
   return (
@@ -1023,6 +1072,134 @@ function ClaimDetailView({ claimId, onBack }) {
                 ))
               )}
             </div>
+          </div>
+
+          {/* Grounded Claim Copilot */}
+          <div className="rounded-xl border border-indigo-200 bg-white">
+            <button
+              type="button"
+              onClick={() => setCopilotOpen((v) => !v)}
+              className="flex w-full items-center justify-between px-4 py-3 text-left"
+            >
+              <div>
+                <div className="text-sm font-semibold text-slate-900">Ask Drishti — Grounded Claim Copilot</div>
+                <div className="text-[11px] text-slate-500">
+                  Grounded strictly on this claim&apos;s documents &amp; {claim.rule_version} policy clauses · Read-only
+                </div>
+              </div>
+              <span className="rounded-md bg-indigo-50 px-2 py-0.5 text-xs font-medium text-indigo-700">
+                {copilotOpen ? 'Collapse' : 'Open'}
+              </span>
+            </button>
+
+            {copilotOpen && (
+              <div className="border-t border-indigo-100 p-4 space-y-3">
+                <div className="flex flex-wrap gap-1.5">
+                  {[
+                    'Explain every deduction with exact policy clauses',
+                    'Check if patient details, dates, and totals match across all pages',
+                    'Summarize key findings and any fraud/query flags for sign-off',
+                  ].map((prompt) => (
+                    <button
+                      key={prompt}
+                      type="button"
+                      disabled={chatBusy}
+                      onClick={() => handleSendChat(prompt)}
+                      className="rounded-full border border-indigo-200 bg-indigo-50/70 px-2.5 py-1 text-[11px] font-medium text-indigo-800 hover:bg-indigo-100 disabled:opacity-50"
+                    >
+                      {prompt}
+                    </button>
+                  ))}
+                </div>
+
+                {chatMessages.length > 0 && (
+                  <div className="max-h-80 space-y-2.5 overflow-y-auto pr-1">
+                    {chatMessages.map((msg) => (
+                      <div
+                        key={msg.id}
+                        className={`rounded-lg p-2.5 text-xs ${
+                          msg.role === 'user'
+                            ? 'ml-8 bg-slate-100 text-slate-900'
+                            : 'mr-2 border border-slate-200 bg-slate-50 text-slate-800'
+                        }`}
+                      >
+                        <div className="whitespace-pre-wrap leading-relaxed">{msg.text}</div>
+
+                        {msg.role === 'assistant' && msg.document_citations?.length > 0 && (
+                          <div className="mt-2 flex flex-wrap gap-1.5">
+                            {msg.document_citations.map((cite, idx) => (
+                              <button
+                                key={`${msg.id}-doc-${idx}`}
+                                type="button"
+                                title={cite.excerpt || 'Jump to cited page'}
+                                onClick={() =>
+                                  handleJumpToCitation({
+                                    document_filename: cite.filename,
+                                    source_page: cite.page,
+                                  })
+                                }
+                                className="inline-flex items-center rounded-md border border-sky-200 bg-sky-50 px-2 py-0.5 text-[11px] font-medium text-sky-800 hover:bg-sky-100"
+                              >
+                                {cite.filename} · p.{cite.page}
+                              </button>
+                            ))}
+                          </div>
+                        )}
+
+                        {msg.role === 'assistant' && msg.policy_citations?.length > 0 && (
+                          <div className="mt-2 space-y-1">
+                            {msg.policy_citations.map((pc, idx) => (
+                              <div
+                                key={`${msg.id}-pol-${idx}`}
+                                className="rounded border border-indigo-100 bg-indigo-50/70 px-2 py-1 text-[11px]"
+                              >
+                                <span className="font-semibold text-indigo-900">{pc.clause}</span>
+                                {pc.title && <span className="text-indigo-800"> · {pc.title}</span>}
+                                {pc.relevance && <div className="mt-0.5 text-indigo-700">{pc.relevance}</div>}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
+                        {msg.role === 'assistant' && (
+                          <div className="mt-1.5 text-[10px] text-slate-400">
+                            {msg.tokens_in} / {msg.tokens_out} tokens · {fmtInrCost(msg.estimated_cost_inr)}
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {chatError && (
+                  <div className="rounded-lg bg-rose-50 px-2.5 py-1.5 text-xs text-rose-700">{chatError}</div>
+                )}
+
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    handleSendChat(chatInput);
+                  }}
+                  className="flex gap-2"
+                >
+                  <input
+                    type="text"
+                    value={chatInput}
+                    maxLength={1000}
+                    onChange={(e) => setChatInput(e.target.value)}
+                    placeholder="Ask about this claim's documents or policy clauses..."
+                    className="flex-1 rounded-lg border border-slate-300 px-3 py-1.5 text-xs focus:border-indigo-500 focus:outline-none"
+                  />
+                  <button
+                    type="submit"
+                    disabled={chatBusy || !chatInput.trim()}
+                    className="rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-700 disabled:opacity-50"
+                  >
+                    {chatBusy ? 'Asking…' : 'Ask'}
+                  </button>
+                </form>
+              </div>
+            )}
           </div>
         </div>
       </div>

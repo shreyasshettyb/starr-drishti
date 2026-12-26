@@ -86,6 +86,18 @@ export async function fetchDocumentBlob(claimId, docId) {
   return { url: URL.createObjectURL(blob), type: blob.type };
 }
 
+export async function askClaimCopilot(claimId, message, history = []) {
+  const res = await apiFetch(`/api/claims/${claimId}/chat`, {
+    method: 'POST',
+    body: JSON.stringify({ message, history }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.error || 'Copilot is temporarily unavailable.');
+  }
+  return res.json();
+}
+
 export async function submitDecision(id, { decision, payable_amount, override_reason }) {
   const res = await apiFetch(`/api/claims/${id}/decision`, {
     method: 'POST',

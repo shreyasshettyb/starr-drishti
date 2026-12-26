@@ -9,6 +9,7 @@ using Npgsql;
 using StarrDrishti.Application.Contracts;
 using StarrDrishti.Application.Interfaces;
 using StarrDrishti.Domain.Adjudication;
+using StarrDrishti.Domain.Copilot;
 using StarrDrishti.Domain.Fraud;
 using StarrDrishti.Infrastructure.Adjudication;
 using StarrDrishti.Infrastructure.Ai;
@@ -73,6 +74,7 @@ builder.Services.AddSingleton<DeterministicAdjudicationEngine>();
 builder.Services.AddSingleton<FraudDetectionService>();
 builder.Services.AddScoped<IFraudDetectionService, PostgresFraudDetectionService>();
 builder.Services.AddScoped<IAdjudicationEngine, PostgresAdjudicationEngine>();
+builder.Services.AddScoped<ClaimChatService>();
 builder.Services.AddScoped<EvalRunnerService>();
 if (runWorkers)
 {
@@ -1107,6 +1109,56 @@ app.MapPatch("/api/claims/{id:guid}/network", async (
 })
 .RequireAuthorization("OfficerOrAdmin");
 
+app.MapPost("/api/claims/{id:guid}/chat", async (
+    Guid id,
+    ClaimChatRequest req,
+    ClaimsPrincipal user,
+    ClaimChatService chatService,
+    CancellationToken ct) =>
+{
+    var message = req.Message?.Trim();
+    if (string.IsNullOrWhiteSpace(message))
+        return Results.BadRequest(new { error = "message is required." });
+
+    if (message.Length > ClaimChatContextBuilder.MaxMessageLength)
+        return Results.BadRequest(new { error = $"message must be {ClaimChatContextBuilder.MaxMessageLength} characters or fewer." });
+
+    var subClaim = user.FindFirst(JwtRegisteredClaimNames.Sub)?.Value;
+    Guid? userId = Guid.TryParse(subClaim, out var parsedUid) ? parsedUid : null;
+    var actorLabel = user.FindFirst(JwtRegisteredClaimNames.Email)?.Value
+        ?? user.FindFirst(JwtRegisteredClaimNames.Name)?.Value
+        ?? "officer";
+
+    try
+    {
+        var reply = await chatService.AskAsync(id, message, req.History, userId, actorLabel, ct);
+        return Results.Ok(reply);
+    }
+    catch (KeyNotFoundException ex)
+    {
+        return Results.NotFound(new { error = ex.Message });
+    }
+    catch (GeminiRateLimitException)
+    {
+        return Results.Json(
+            new { error = "Copilot is temporarily busy (rate limit reached). Please try again in a moment." },
+            statusCode: StatusCodes.Status503ServiceUnavailable);
+    }
+    catch (ClaimChatInvalidResponseException)
+    {
+        return Results.Json(
+            new { error = "Copilot returned an invalid response. Please try asking again." },
+            statusCode: StatusCodes.Status503ServiceUnavailable);
+    }
+    catch (Exception ex) when (ex is TaskCanceledException or TimeoutException or HttpRequestException or InvalidOperationException)
+    {
+        return Results.Json(
+            new { error = "Copilot is temporarily unavailable. Please try again shortly." },
+            statusCode: StatusCodes.Status503ServiceUnavailable);
+    }
+})
+.RequireAuthorization("OfficerOrAdmin");
+
 app.MapPost("/api/claims/{id:guid}/decision", async (
     Guid id,
     OfficerDecisionRequest req,
@@ -1571,6 +1623,9 @@ static bool IsSafeExternalUrl(string rawUrl)
 }
 
 sealed record LoginRequest(string Email, string Password);
+sealed record ClaimChatRequest(
+    [property: System.Text.Json.Serialization.JsonPropertyName("message")] string Message,
+    [property: System.Text.Json.Serialization.JsonPropertyName("history")] IReadOnlyList<ClaimChatMessageInput>? History = null);
 sealed record UpdateNetworkRequest(
     [property: System.Text.Json.Serialization.JsonPropertyName("network")] bool Network);
 sealed record OfficerDecisionRequest(

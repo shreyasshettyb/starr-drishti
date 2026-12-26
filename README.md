@@ -87,6 +87,7 @@ Run shadow evals (`persist=false`) via `POST /api/evals/run` or the **Evals** ta
 - `PATCH /api/claims/{id}/network` — Sets `{ "network": true | false }`, logs `network_status_updated`, and re-adjudicates.
 - `POST /api/claims/{id}/decision` — Saves officer decision/override and enqueues SOAP outbox sync.
 - `POST /api/claims/{id}/readjudicate` — Status-aware re-adjudication (`ruleVersion`, `forceOverride`, `force`).
+- `POST /api/claims/{id}/chat` — Grounded single-claim Officer Copilot Q&A returning structured `answer`, clickable `document_citations`, `policy_citations`, token usage, and estimated INR cost (logged as `officer_chat_queried`).
 - `POST /api/evals/run` — Runs eval (`dataset=gold_set_20|m7_eval_set`, `forceRuleVersion=auto|v1`, `persist=false|true`).
 - `GET /api/evals/runs` — Lists historical evaluation runs.
 
@@ -94,6 +95,9 @@ Run shadow evals (`persist=false`) via `POST /api/evals/run` or the **Evals** ta
 - `GET /api/health` — Returns service health, `run_mode`, and DB status.
 
 ---
+
+## Bonus Features
+- **Grounded Single-Claim Officer Copilot (`POST /api/claims/{id}/chat`)**: Collapsible panel inside `ClaimDetailView` strictly scoped to the active `submission_version` documents, line-item rule traces, and version-routed policy clauses (`rules/policy-clauses.json`). Returns clickable document/page citation chips wired to the PDF/image viewer and styled policy clause badges while treating deterministic C# settlement totals as authoritative.
 
 ## Documentation
 - [ARCHITECTURE.md](ARCHITECTURE.md) — System design, M1–M6 foundations, and M7 zero-breakage rollout.
