@@ -159,10 +159,14 @@ app.Use(async (context, next) =>
     context.Response.Headers["X-Frame-Options"] = "DENY";
     context.Response.Headers["Referrer-Policy"] = "strict-origin-when-cross-origin";
     context.Response.Headers["X-XSS-Protection"] = "0";
-    context.Response.Headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'";
+    context.Response.Headers["Content-Security-Policy"] = context.Request.Path.StartsWithSegments("/api")
+        ? "default-src 'none'; frame-ancestors 'none'"
+        : "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; frame-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'";
     await next();
 });
 
+app.UseDefaultFiles();
+app.UseStaticFiles();
 app.UseCors("WorkbenchCors");
 app.UseAuthentication();
 app.UseAuthorization();
@@ -234,6 +238,10 @@ app.MapPost("/api/auth/login", async (
 
     return Results.Ok(new
     {
+        token,
+        email,
+        display_name = displayName,
+        role,
         access_token = token,
         token_type = "Bearer",
         expires_in = 7200,
@@ -319,10 +327,30 @@ app.MapPost("/api/evals/run", async (
     EvalRunnerService evalRunner,
     string? ruleVersion,
     string? notes,
+    bool? persist,
     CancellationToken ct) =>
 {
-    var summary = await evalRunner.RunAsync(ruleVersion, notes, ct);
+    var summary = await evalRunner.RunAsync(ruleVersion, notes, persist ?? false, ct);
     return Results.Ok(summary);
+})
+.RequireAuthorization("OfficerOrAdmin");
+
+app.MapPost("/api/claims/{id:guid}/readjudicate", async (
+    Guid id,
+    EvalRunnerService evalRunner,
+    string? ruleVersion,
+    bool? forceOverride,
+    CancellationToken ct) =>
+{
+    try
+    {
+        var result = await evalRunner.ReAdjudicateClaimAsync(id, ruleVersion, forceOverride ?? false, ct);
+        return Results.Ok(result);
+    }
+    catch (KeyNotFoundException ex)
+    {
+        return Results.NotFound(new { error = ex.Message });
+    }
 })
 .RequireAuthorization("OfficerOrAdmin");
 
@@ -335,6 +363,827 @@ app.MapGet("/api/evals/runs", async (
     return Results.Ok(runs);
 })
 .RequireAuthorization("OfficerOrAdmin");
+
+// Zone 2 (JWT-Protected): Officer Workbench Claim APIs
+app.MapGet("/api/claims", async (
+    string? status,
+    string? decision,
+    string? search,
+    NpgsqlDataSource ds,
+    CancellationToken ct) =>
+{
+    await using var conn = await ds.OpenConnectionAsync(ct);
+    var where = new List<string>();
+    await using var cmd = new NpgsqlCommand { Connection = conn };
+
+    if (!string.IsNullOrWhiteSpace(status))
+    {
+        where.Add("c.status = @status");
+        cmd.Parameters.AddWithValue("status", status.Trim().ToLowerInvariant());
+    }
+
+    if (!string.IsNullOrWhiteSpace(decision))
+    {
+        where.Add("c.decision = @decision");
+        cmd.Parameters.AddWithValue("decision", decision.Trim().ToLowerInvariant());
+    }
+
+    if (!string.IsNullOrWhiteSpace(search))
+    {
+        where.Add("(c.external_claim_id ILIKE @search OR c.policy_number ILIKE @search)");
+        cmd.Parameters.AddWithValue("search", $"%{search.Trim()}%");
+    }
+
+    var whereSql = where.Count > 0 ? $"WHERE {string.Join(" AND ", where)}" : string.Empty;
+    cmd.CommandText = $"""
+        SELECT
+            c.id,
+            c.external_claim_id,
+            c.policy_number,
+            c.status,
+            c.decision,
+            c.billed_amount,
+            c.payable_amount,
+            c.fraud_flags,
+            (SELECT s.soap_status FROM soap_sync_records s WHERE s.claim_id = c.id ORDER BY s.decision_version DESC, s.created_at DESC LIMIT 1) AS soap_status,
+            c.created_at
+        FROM claims c
+        {whereSql}
+        ORDER BY c.created_at DESC
+        LIMIT 200;
+        """;
+
+    var items = new List<object>();
+    await using var reader = await cmd.ExecuteReaderAsync(ct);
+    while (await reader.ReadAsync(ct))
+    {
+        items.Add(new
+        {
+            id = reader.GetGuid(0),
+            external_claim_id = reader.GetString(1),
+            policy_number = reader.GetString(2),
+            status = reader.GetString(3),
+            decision = reader.IsDBNull(4) ? null : reader.GetString(4),
+            billed_amount = reader.IsDBNull(5) ? (decimal?)null : reader.GetDecimal(5),
+            payable_amount = reader.IsDBNull(6) ? (decimal?)null : reader.GetDecimal(6),
+            fraud_flags = reader.IsDBNull(7) ? Array.Empty<string>() : reader.GetFieldValue<string[]>(7),
+            soap_status = reader.IsDBNull(8) ? null : reader.GetString(8),
+            created_at = reader.GetFieldValue<DateTimeOffset>(9)
+        });
+    }
+
+    return Results.Ok(items);
+})
+.RequireAuthorization("OfficerOrAdmin");
+
+app.MapGet("/api/claims/{id:guid}", async (
+    Guid id,
+    NpgsqlDataSource ds,
+    CancellationToken ct) =>
+{
+    await using var conn = await ds.OpenConnectionAsync(ct);
+
+    object? claim = null;
+    await using (var cmd = new NpgsqlCommand("""
+        SELECT
+            id, external_claim_id, source, policy_number, network_hospital, claim_type,
+            status, stage, decision_version, rule_version, decision,
+            billed_amount, deducted_amount, payable_amount, override_reason,
+            reviewed_by_user_id, reviewed_at,
+            policy_snapshot::text, extracted_fields::text, fraud_flags, fraud_evidence::text,
+            stage_timings_ms::text, llm_tokens_in, llm_tokens_out,
+            error_message, created_at, updated_at, completed_at
+        FROM claims
+        WHERE id = @id;
+        """, conn))
+    {
+        cmd.Parameters.AddWithValue("id", id);
+        await using var r = await cmd.ExecuteReaderAsync(ct);
+        if (!await r.ReadAsync(ct))
+            return Results.NotFound(new { error = $"Claim '{id}' not found." });
+
+        claim = new
+        {
+            id = r.GetGuid(0),
+            external_claim_id = r.GetString(1),
+            source = r.GetString(2),
+            policy_number = r.GetString(3),
+            network_hospital = r.GetBoolean(4),
+            claim_type = r.GetString(5),
+            status = r.GetString(6),
+            stage = r.GetString(7),
+            decision_version = r.GetInt32(8),
+            rule_version = r.GetString(9),
+            decision = r.IsDBNull(10) ? null : r.GetString(10),
+            billed_amount = r.IsDBNull(11) ? (decimal?)null : r.GetDecimal(11),
+            deducted_amount = r.IsDBNull(12) ? (decimal?)null : r.GetDecimal(12),
+            payable_amount = r.IsDBNull(13) ? (decimal?)null : r.GetDecimal(13),
+            override_reason = r.IsDBNull(14) ? null : r.GetString(14),
+            reviewed_by_user_id = r.IsDBNull(15) ? (Guid?)null : r.GetGuid(15),
+            reviewed_at = r.IsDBNull(16) ? (DateTimeOffset?)null : r.GetFieldValue<DateTimeOffset>(16),
+            policy_snapshot = System.Text.Json.JsonSerializer.Deserialize<object>(r.GetString(17)),
+            extracted_fields = System.Text.Json.JsonSerializer.Deserialize<object>(r.GetString(18)),
+            fraud_flags = r.IsDBNull(19) ? Array.Empty<string>() : r.GetFieldValue<string[]>(19),
+            fraud_evidence = System.Text.Json.JsonSerializer.Deserialize<object>(r.GetString(20)),
+            stage_timings_ms = System.Text.Json.JsonSerializer.Deserialize<object>(r.GetString(21)),
+            llm_tokens_in = r.GetInt32(22),
+            llm_tokens_out = r.GetInt32(23),
+            error_message = r.IsDBNull(24) ? null : r.GetString(24),
+            created_at = r.GetFieldValue<DateTimeOffset>(25),
+            updated_at = r.GetFieldValue<DateTimeOffset>(26),
+            completed_at = r.IsDBNull(27) ? (DateTimeOffset?)null : r.GetFieldValue<DateTimeOffset>(27)
+        };
+    }
+
+    var documents = new List<object>();
+    await using (var cmd = new NpgsqlCommand("""
+        SELECT id, original_filename, mime_type, file_size_bytes, page_count, processing_status, error_message, created_at
+        FROM claim_documents
+        WHERE claim_id = @id
+        ORDER BY created_at ASC;
+        """, conn))
+    {
+        cmd.Parameters.AddWithValue("id", id);
+        await using var r = await cmd.ExecuteReaderAsync(ct);
+        while (await r.ReadAsync(ct))
+        {
+            documents.Add(new
+            {
+                id = r.GetGuid(0),
+                original_filename = r.GetString(1),
+                mime_type = r.GetString(2),
+                file_size_bytes = r.GetInt64(3),
+                page_count = r.IsDBNull(4) ? (int?)null : r.GetInt32(4),
+                processing_status = r.GetString(5),
+                error_message = r.IsDBNull(6) ? null : r.GetString(6),
+                created_at = r.GetFieldValue<DateTimeOffset>(7)
+            });
+        }
+    }
+
+    var pages = new List<object>();
+    await using (var cmd = new NpgsqlCommand("""
+        SELECT id, document_id, page_number, page_type, detected_language, is_handwritten, confidence, raw_script_text, english_text
+        FROM claim_pages
+        WHERE claim_id = @id
+        ORDER BY document_id, page_number ASC;
+        """, conn))
+    {
+        cmd.Parameters.AddWithValue("id", id);
+        await using var r = await cmd.ExecuteReaderAsync(ct);
+        while (await r.ReadAsync(ct))
+        {
+            pages.Add(new
+            {
+                id = r.GetGuid(0),
+                document_id = r.GetGuid(1),
+                page_number = r.GetInt32(2),
+                page_type = r.GetString(3),
+                detected_language = r.GetString(4),
+                is_handwritten = r.GetBoolean(5),
+                confidence = r.IsDBNull(6) ? (decimal?)null : r.GetDecimal(6),
+                raw_script_text = r.IsDBNull(7) ? null : r.GetString(7),
+                english_text = r.IsDBNull(8) ? null : r.GetString(8)
+            });
+        }
+    }
+
+    var lineItems = new List<object>();
+    await using (var cmd = new NpgsqlCommand("""
+        SELECT
+            li.id, li.document_id, d.original_filename, li.source_page,
+            li.description, li.charge_category, li.billed_amount, li.deducted_amount, li.payable_amount,
+            li.deduction_rule_code, li.rule_trace_json::text, li.policy_citation::text,
+            li.is_duplicate_within_claim, li.confidence
+        FROM claim_line_items li
+        LEFT JOIN claim_documents d ON d.id = li.document_id AND d.claim_id = li.claim_id
+        WHERE li.claim_id = @id
+        ORDER BY li.source_page ASC, li.id ASC;
+        """, conn))
+    {
+        cmd.Parameters.AddWithValue("id", id);
+        await using var r = await cmd.ExecuteReaderAsync(ct);
+        while (await r.ReadAsync(ct))
+        {
+            lineItems.Add(new
+            {
+                id = r.GetGuid(0),
+                document_id = r.IsDBNull(1) ? (Guid?)null : r.GetGuid(1),
+                document_filename = r.IsDBNull(2) ? null : r.GetString(2),
+                source_page = r.GetInt32(3),
+                description = r.GetString(4),
+                charge_category = r.GetString(5),
+                billed_amount = r.GetDecimal(6),
+                deducted_amount = r.GetDecimal(7),
+                payable_amount = r.GetDecimal(8),
+                deduction_rule_code = r.IsDBNull(9) ? null : r.GetString(9),
+                rule_trace_json = System.Text.Json.JsonSerializer.Deserialize<object>(r.GetString(10)),
+                policy_citation = r.IsDBNull(11) ? null : System.Text.Json.JsonSerializer.Deserialize<object>(r.GetString(11)),
+                is_duplicate_within_claim = r.GetBoolean(12),
+                confidence = r.IsDBNull(13) ? (decimal?)null : r.GetDecimal(13)
+            });
+        }
+    }
+
+    var auditEvents = new List<object>();
+    var fraudFlagsByVersion = new Dictionary<int, string[]>();
+    await using (var cmd = new NpgsqlCommand("""
+        SELECT id, actor_type, actor_label, event_type, payload_json::text, created_at
+        FROM audit_events
+        WHERE claim_id = @id
+        ORDER BY created_at ASC, id ASC;
+        """, conn))
+    {
+        cmd.Parameters.AddWithValue("id", id);
+        await using var r = await cmd.ExecuteReaderAsync(ct);
+        while (await r.ReadAsync(ct))
+        {
+            var eventType = r.GetString(3);
+            var payloadText = r.GetString(4);
+            if (string.Equals(eventType, "claim_readjudicated", StringComparison.OrdinalIgnoreCase))
+            {
+                using var doc = System.Text.Json.JsonDocument.Parse(payloadText);
+                var root = doc.RootElement;
+                if (root.TryGetProperty("previous_decision_version", out var prevVerProp) &&
+                    prevVerProp.TryGetInt32(out var prevVer) &&
+                    root.TryGetProperty("previous_fraud_flags", out var prevFlagsProp) &&
+                    prevFlagsProp.ValueKind == System.Text.Json.JsonValueKind.Array &&
+                    !fraudFlagsByVersion.ContainsKey(prevVer))
+                {
+                    fraudFlagsByVersion[prevVer] = prevFlagsProp.EnumerateArray()
+                        .Where(x => x.ValueKind == System.Text.Json.JsonValueKind.String)
+                        .Select(x => x.GetString()!)
+                        .ToArray();
+                }
+
+                if (root.TryGetProperty("decision_version", out var newVerProp) &&
+                    newVerProp.TryGetInt32(out var newVer) &&
+                    root.TryGetProperty("new_fraud_flags", out var newFlagsProp) &&
+                    newFlagsProp.ValueKind == System.Text.Json.JsonValueKind.Array)
+                {
+                    fraudFlagsByVersion[newVer] = newFlagsProp.EnumerateArray()
+                        .Where(x => x.ValueKind == System.Text.Json.JsonValueKind.String)
+                        .Select(x => x.GetString()!)
+                        .ToArray();
+                }
+            }
+
+            auditEvents.Add(new
+            {
+                id = r.GetInt64(0),
+                actor_type = r.GetString(1),
+                actor_label = r.GetString(2),
+                event_type = eventType,
+                payload_json = System.Text.Json.JsonSerializer.Deserialize<object>(payloadText),
+                created_at = r.GetFieldValue<DateTimeOffset>(5)
+            });
+        }
+    }
+
+    object? soapSyncRecord = null;
+    await using (var cmd = new NpgsqlCommand("""
+        SELECT id, decision_version, idempotency_key, soap_status, core_reference_id,
+               attempt_count, next_attempt_at, last_latency_ms, last_error, synced_at, created_at
+        FROM soap_sync_records
+        WHERE claim_id = @id
+        ORDER BY decision_version DESC, created_at DESC
+        LIMIT 1;
+        """, conn))
+    {
+        cmd.Parameters.AddWithValue("id", id);
+        await using var r = await cmd.ExecuteReaderAsync(ct);
+        if (await r.ReadAsync(ct))
+        {
+            soapSyncRecord = new
+            {
+                id = r.GetGuid(0),
+                decision_version = r.GetInt32(1),
+                idempotency_key = r.GetString(2),
+                soap_status = r.GetString(3),
+                core_reference_id = r.IsDBNull(4) ? null : r.GetString(4),
+                attempt_count = r.GetInt32(5),
+                next_attempt_at = r.GetFieldValue<DateTimeOffset>(6),
+                last_latency_ms = r.IsDBNull(7) ? (int?)null : r.GetInt32(7),
+                last_error = r.IsDBNull(8) ? null : r.GetString(8),
+                synced_at = r.IsDBNull(9) ? (DateTimeOffset?)null : r.GetFieldValue<DateTimeOffset>(9),
+                created_at = r.GetFieldValue<DateTimeOffset>(10)
+            };
+        }
+    }
+
+    var adjudications = new List<object>();
+    var currentClaimVersion = (int)((dynamic)claim).decision_version;
+    var currentClaimFraudFlags = (string[])((dynamic)claim).fraud_flags;
+    await using (var cmd = new NpgsqlCommand("""
+        SELECT id, decision_version, rule_version, decision,
+               billed_amount, deducted_amount, payable_amount, line_items_json::text, created_at
+        FROM claim_adjudications
+        WHERE claim_id = @id
+        ORDER BY decision_version DESC, created_at DESC;
+        """, conn))
+    {
+        cmd.Parameters.AddWithValue("id", id);
+        await using var r = await cmd.ExecuteReaderAsync(ct);
+        while (await r.ReadAsync(ct))
+        {
+            var decVer = r.GetInt32(1);
+            var versionFraudFlags = fraudFlagsByVersion.TryGetValue(decVer, out var f)
+                ? f
+                : (decVer == currentClaimVersion ? currentClaimFraudFlags : Array.Empty<string>());
+
+            adjudications.Add(new
+            {
+                id = r.GetInt64(0),
+                decision_version = decVer,
+                rule_version = r.GetString(2),
+                decision = r.GetString(3),
+                billed_amount = r.GetDecimal(4),
+                deducted_amount = r.GetDecimal(5),
+                payable_amount = r.GetDecimal(6),
+                fraud_flags = versionFraudFlags,
+                line_items_json = System.Text.Json.JsonSerializer.Deserialize<object>(r.GetString(7)),
+                created_at = r.GetFieldValue<DateTimeOffset>(8)
+            });
+        }
+    }
+
+    return Results.Ok(new
+    {
+        claim,
+        documents,
+        pages,
+        line_items = lineItems,
+        fraud_flags = ((dynamic)claim).fraud_flags,
+        audit_events = auditEvents,
+        adjudications,
+        soap_sync_record = soapSyncRecord
+    });
+})
+.RequireAuthorization("OfficerOrAdmin");
+
+app.MapGet("/api/claims/{id:guid}/documents/{docId:guid}/file", async (
+    Guid id,
+    Guid docId,
+    NpgsqlDataSource ds,
+    LocalDocumentStorageOptions storageOptions,
+    CancellationToken ct) =>
+{
+    await using var conn = await ds.OpenConnectionAsync(ct);
+    await using var cmd = new NpgsqlCommand("""
+        SELECT storage_key, mime_type, original_filename
+        FROM claim_documents
+        WHERE id = @docId AND claim_id = @id
+        LIMIT 1;
+        """, conn);
+    cmd.Parameters.AddWithValue("id", id);
+    cmd.Parameters.AddWithValue("docId", docId);
+
+    await using var r = await cmd.ExecuteReaderAsync(ct);
+    if (!await r.ReadAsync(ct))
+        return Results.NotFound(new { error = "Document not found." });
+
+    var storageKey = r.GetString(0);
+    var mimeType = r.IsDBNull(1) ? "application/octet-stream" : r.GetString(1);
+    var filename = r.GetString(2);
+
+    var basePath = Path.GetFullPath(storageOptions.LocalStoragePath);
+    var fullPath = Path.GetFullPath(Path.Combine(basePath, storageKey));
+    if (!fullPath.StartsWith(basePath, StringComparison.OrdinalIgnoreCase) || !File.Exists(fullPath))
+        return Results.NotFound(new { error = "Stored document file not found." });
+
+    var ext = Path.GetExtension(fullPath).ToLowerInvariant();
+    var contentType = ext switch
+    {
+        ".pdf" => "application/pdf",
+        ".jpg" or ".jpeg" => "image/jpeg",
+        ".png" => "image/png",
+        _ => mimeType
+    };
+
+    var stream = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, useAsync: true);
+    return Results.File(stream, contentType, filename, enableRangeProcessing: true);
+})
+.RequireAuthorization("OfficerOrAdmin");
+
+app.MapPost("/api/claims/{id:guid}/decision", async (
+    Guid id,
+    OfficerDecisionRequest req,
+    ClaimsPrincipal user,
+    NpgsqlDataSource ds,
+    CancellationToken ct) =>
+{
+    var allowedDecisions = new[] { "approve", "partial", "reject", "query" };
+    var normalizedDecision = req.Decision?.Trim().ToLowerInvariant();
+    if (string.IsNullOrWhiteSpace(normalizedDecision) || !allowedDecisions.Contains(normalizedDecision))
+        return Results.BadRequest(new { error = "decision must be one of: approve, partial, reject, query." });
+
+    if (req.PayableAmount < 0)
+        return Results.BadRequest(new { error = "payable_amount cannot be negative." });
+
+    var subClaim = user.FindFirst(JwtRegisteredClaimNames.Sub)?.Value;
+    Guid? userId = Guid.TryParse(subClaim, out var parsedUid) ? parsedUid : null;
+    var actorLabel = user.FindFirst(JwtRegisteredClaimNames.Email)?.Value
+        ?? user.FindFirst(JwtRegisteredClaimNames.Name)?.Value
+        ?? "officer";
+
+    await using var conn = await ds.OpenConnectionAsync(ct);
+    await using var tx = await conn.BeginTransactionAsync(ct);
+
+    string ruleVersion;
+    int currentVersion;
+    string? prevDecision;
+    decimal prevBilled;
+    decimal? prevPayable;
+
+    await using (var cmd = new NpgsqlCommand("""
+        SELECT rule_version, decision_version, decision, COALESCE(billed_amount, 0), payable_amount
+        FROM claims
+        WHERE id = @id
+        FOR UPDATE;
+        """, conn, tx))
+    {
+        cmd.Parameters.AddWithValue("id", id);
+        await using var r = await cmd.ExecuteReaderAsync(ct);
+        if (!await r.ReadAsync(ct))
+            return Results.NotFound(new { error = $"Claim '{id}' not found." });
+
+        ruleVersion = r.GetString(0);
+        currentVersion = r.GetInt32(1);
+        prevDecision = r.IsDBNull(2) ? null : r.GetString(2);
+        prevBilled = r.GetDecimal(3);
+        prevPayable = r.IsDBNull(4) ? (decimal?)null : r.GetDecimal(4);
+    }
+
+    var isChanged = !string.Equals(prevDecision, normalizedDecision, StringComparison.OrdinalIgnoreCase)
+        || prevPayable != req.PayableAmount;
+
+    if (isChanged && string.IsNullOrWhiteSpace(req.OverrideReason))
+    {
+        return Results.BadRequest(new { error = "override_reason is required when changing decision or payable_amount." });
+    }
+
+    var nextVersion = currentVersion + 1;
+    var deducted = Math.Max(0, prevBilled - req.PayableAmount);
+
+    await using (var cmd = new NpgsqlCommand("""
+        UPDATE claims
+        SET decision = @decision,
+            payable_amount = @payable,
+            deducted_amount = @deducted,
+            decision_version = @version,
+            override_reason = @reason,
+            reviewed_by_user_id = @userId,
+            reviewed_at = now()
+        WHERE id = @id;
+        """, conn, tx))
+    {
+        cmd.Parameters.AddWithValue("id", id);
+        cmd.Parameters.AddWithValue("decision", normalizedDecision);
+        cmd.Parameters.AddWithValue("payable", req.PayableAmount);
+        cmd.Parameters.AddWithValue("deducted", deducted);
+        cmd.Parameters.AddWithValue("version", nextVersion);
+        cmd.Parameters.AddWithValue("reason", (object?)req.OverrideReason?.Trim() ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("userId", (object?)userId ?? DBNull.Value);
+        await cmd.ExecuteNonQueryAsync(ct);
+    }
+
+    string lineItemsJson;
+    await using (var cmd = new NpgsqlCommand("""
+        SELECT COALESCE(jsonb_agg(jsonb_build_object(
+            'description', description,
+            'charge_category', charge_category,
+            'billed_amount', billed_amount,
+            'deducted_amount', deducted_amount,
+            'payable_amount', payable_amount,
+            'deduction_rule_code', deduction_rule_code
+        )), '[]'::jsonb)::text
+        FROM claim_line_items
+        WHERE claim_id = @id;
+        """, conn, tx))
+    {
+        cmd.Parameters.AddWithValue("id", id);
+        lineItemsJson = (string?)await cmd.ExecuteScalarAsync(ct) ?? "[]";
+    }
+
+    await using (var cmd = new NpgsqlCommand("""
+        INSERT INTO claim_adjudications (
+            claim_id, decision_version, rule_version, decision,
+            billed_amount, deducted_amount, payable_amount, line_items_json, created_by
+        )
+        VALUES (
+            @id, @version, @ruleVersion, @decision,
+            @billed, @deducted, @payable, @lineItemsJson::jsonb, @userId
+        );
+        """, conn, tx))
+    {
+        cmd.Parameters.AddWithValue("id", id);
+        cmd.Parameters.AddWithValue("version", nextVersion);
+        cmd.Parameters.AddWithValue("ruleVersion", ruleVersion);
+        cmd.Parameters.AddWithValue("decision", normalizedDecision);
+        cmd.Parameters.AddWithValue("billed", prevBilled);
+        cmd.Parameters.AddWithValue("deducted", deducted);
+        cmd.Parameters.AddWithValue("payable", req.PayableAmount);
+        cmd.Parameters.AddWithValue("lineItemsJson", lineItemsJson);
+        cmd.Parameters.AddWithValue("userId", (object?)userId ?? DBNull.Value);
+        await cmd.ExecuteNonQueryAsync(ct);
+    }
+
+    var auditPayload = System.Text.Json.JsonSerializer.Serialize(new
+    {
+        previous_decision = prevDecision,
+        new_decision = normalizedDecision,
+        previous_payable = prevPayable,
+        new_payable = req.PayableAmount,
+        decision_version = nextVersion,
+        override_reason = req.OverrideReason?.Trim()
+    });
+
+    await using (var cmd = new NpgsqlCommand("""
+        INSERT INTO audit_events (claim_id, actor_type, actor_user_id, actor_label, event_type, payload_json)
+        VALUES (@id, 'user', @userId, @actorLabel, 'officer_decision', @payload::jsonb);
+        """, conn, tx))
+    {
+        cmd.Parameters.AddWithValue("id", id);
+        cmd.Parameters.AddWithValue("userId", (object?)userId ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("actorLabel", actorLabel);
+        cmd.Parameters.AddWithValue("payload", auditPayload);
+        await cmd.ExecuteNonQueryAsync(ct);
+    }
+
+    var idempotencyKey = $"{id:N}:v{nextVersion}";
+    await using (var cmd = new NpgsqlCommand("""
+        INSERT INTO soap_sync_records (claim_id, decision_version, idempotency_key, soap_status, next_attempt_at)
+        VALUES (@id, @version, @idemKey, 'pending', now());
+        """, conn, tx))
+    {
+        cmd.Parameters.AddWithValue("id", id);
+        cmd.Parameters.AddWithValue("version", nextVersion);
+        cmd.Parameters.AddWithValue("idemKey", idempotencyKey);
+        await cmd.ExecuteNonQueryAsync(ct);
+    }
+
+    await tx.CommitAsync(ct);
+
+    return Results.Ok(new
+    {
+        id,
+        decision = normalizedDecision,
+        payable_amount = req.PayableAmount,
+        deducted_amount = deducted,
+        decision_version = nextVersion,
+        override_reason = req.OverrideReason?.Trim(),
+        soap_status = "pending"
+    });
+})
+.RequireAuthorization("OfficerOrAdmin");
+
+app.MapPost("/api/claims/{id:guid}/soap-retry", async (
+    Guid id,
+    ClaimsPrincipal user,
+    NpgsqlDataSource ds,
+    CancellationToken ct) =>
+{
+    var subClaim = user.FindFirst(JwtRegisteredClaimNames.Sub)?.Value;
+    Guid? userId = Guid.TryParse(subClaim, out var parsedUid) ? parsedUid : null;
+    var actorLabel = user.FindFirst(JwtRegisteredClaimNames.Email)?.Value
+        ?? user.FindFirst(JwtRegisteredClaimNames.Name)?.Value
+        ?? "officer";
+
+    await using var conn = await ds.OpenConnectionAsync(ct);
+    await using var cmd = new NpgsqlCommand("""
+        UPDATE soap_sync_records
+        SET soap_status = 'pending',
+            next_attempt_at = now(),
+            last_error = NULL
+        WHERE id = (
+            SELECT id FROM soap_sync_records
+            WHERE claim_id = @id AND soap_status = 'failed'
+            ORDER BY decision_version DESC, created_at DESC
+            LIMIT 1
+        )
+        RETURNING id, decision_version, soap_status;
+        """, conn);
+    cmd.Parameters.AddWithValue("id", id);
+
+    await using var r = await cmd.ExecuteReaderAsync(ct);
+    if (!await r.ReadAsync(ct))
+        return Results.NotFound(new { error = "No failed SOAP sync record found for this claim." });
+
+    var recordId = r.GetGuid(0);
+    var version = r.GetInt32(1);
+    var soapStatus = r.GetString(2);
+    await r.CloseAsync();
+
+    await using (var auditCmd = new NpgsqlCommand("""
+        INSERT INTO audit_events (claim_id, actor_type, actor_user_id, actor_label, event_type, payload_json)
+        VALUES (@id, 'user', @userId, @actorLabel, 'soap_retry_requested', @payload::jsonb);
+        """, conn))
+    {
+        auditCmd.Parameters.AddWithValue("id", id);
+        auditCmd.Parameters.AddWithValue("userId", (object?)userId ?? DBNull.Value);
+        auditCmd.Parameters.AddWithValue("actorLabel", actorLabel);
+        auditCmd.Parameters.AddWithValue("payload", System.Text.Json.JsonSerializer.Serialize(new { soap_sync_record_id = recordId, decision_version = version }));
+        await auditCmd.ExecuteNonQueryAsync(ct);
+    }
+
+    return Results.Ok(new { id = recordId, claim_id = id, decision_version = version, soap_status = soapStatus });
+})
+.RequireAuthorization("OfficerOrAdmin");
+
+app.MapPost("/api/claims/{id:guid}/soap-reconcile", async (
+    Guid id,
+    ClaimsPrincipal user,
+    NpgsqlDataSource ds,
+    ISoapCoreClient soapClient,
+    CancellationToken ct) =>
+{
+    var subClaim = user.FindFirst(JwtRegisteredClaimNames.Sub)?.Value;
+    Guid? userId = Guid.TryParse(subClaim, out var parsedUid) ? parsedUid : null;
+    var actorLabel = user.FindFirst(JwtRegisteredClaimNames.Email)?.Value
+        ?? user.FindFirst(JwtRegisteredClaimNames.Name)?.Value
+        ?? "officer";
+
+    await using var conn = await ds.OpenConnectionAsync(ct);
+    string? externalClaimId;
+    await using (var cmd = new NpgsqlCommand("SELECT external_claim_id FROM claims WHERE id = @id;", conn))
+    {
+        cmd.Parameters.AddWithValue("id", id);
+        externalClaimId = (string?)await cmd.ExecuteScalarAsync(ct);
+    }
+
+    if (externalClaimId is null)
+        return Results.NotFound(new { error = $"Claim '{id}' not found." });
+
+    var soapStatus = await soapClient.GetClaimStatusAsync(externalClaimId, ct);
+
+    await using (var cmd = new NpgsqlCommand("""
+        UPDATE soap_sync_records
+        SET core_reference_id = COALESCE(@coreRef, core_reference_id),
+            core_status_raw = @coreRaw,
+            last_latency_ms = @latency,
+            reconciled_at = now()
+        WHERE id = (
+            SELECT id FROM soap_sync_records
+            WHERE claim_id = @id
+            ORDER BY decision_version DESC, created_at DESC
+            LIMIT 1
+        );
+        """, conn))
+    {
+        cmd.Parameters.AddWithValue("id", id);
+        cmd.Parameters.AddWithValue("coreRef", (object?)soapStatus.CoreReferenceId ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("coreRaw", (object?)soapStatus.CoreStatusRaw ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("latency", soapStatus.LatencyMs);
+        await cmd.ExecuteNonQueryAsync(ct);
+    }
+
+    await using (var auditCmd = new NpgsqlCommand("""
+        INSERT INTO audit_events (claim_id, actor_type, actor_user_id, actor_label, event_type, payload_json)
+        VALUES (@id, 'user', @userId, @actorLabel, 'soap_reconciled', @payload::jsonb);
+        """, conn))
+    {
+        auditCmd.Parameters.AddWithValue("id", id);
+        auditCmd.Parameters.AddWithValue("userId", (object?)userId ?? DBNull.Value);
+        auditCmd.Parameters.AddWithValue("actorLabel", actorLabel);
+        auditCmd.Parameters.AddWithValue("payload", System.Text.Json.JsonSerializer.Serialize(new
+        {
+            core_reference_id = soapStatus.CoreReferenceId,
+            core_status_raw = soapStatus.CoreStatusRaw,
+            latency_ms = soapStatus.LatencyMs
+        }));
+        await auditCmd.ExecuteNonQueryAsync(ct);
+    }
+
+    return Results.Ok(soapStatus);
+})
+.RequireAuthorization("OfficerOrAdmin");
+
+app.MapPost("/api/claims", async (
+    HttpRequest request,
+    ClaimsPrincipal user,
+    NpgsqlDataSource ds,
+    LocalDocumentStorageOptions storageOptions,
+    CancellationToken ct) =>
+{
+    if (!request.HasFormContentType)
+        return Results.BadRequest(new { error = "multipart/form-data is required." });
+
+    var form = await request.ReadFormAsync(ct);
+    var policyNumber = form["policy_number"].ToString().Trim();
+    var externalClaimId = form["external_claim_id"].ToString().Trim();
+    var claimType = string.IsNullOrWhiteSpace(form["claim_type"]) ? "inpatient" : form["claim_type"].ToString().Trim();
+    var networkHospital = !string.Equals(form["network_hospital"], "false", StringComparison.OrdinalIgnoreCase);
+
+    if (string.IsNullOrWhiteSpace(policyNumber))
+        return Results.BadRequest(new { error = "policy_number is required." });
+
+    if (form.Files.Count == 0)
+        return Results.BadRequest(new { error = "At least one file is required." });
+
+    if (string.IsNullOrWhiteSpace(externalClaimId))
+        externalClaimId = $"WB-{DateTimeOffset.UtcNow:yyyyMMddHHmmss}-{Guid.NewGuid().ToString("N")[..6].ToUpperInvariant()}";
+
+    var maxBytes = storageOptions.MaxUploadMb * 1024L * 1024L;
+    foreach (var file in form.Files)
+    {
+        if (file.Length <= 0 || file.Length > maxBytes)
+            return Results.BadRequest(new { error = $"File '{file.FileName}' must be between 1 byte and {storageOptions.MaxUploadMb} MB." });
+    }
+
+    var claimId = Guid.NewGuid();
+    var basePath = Path.GetFullPath(storageOptions.LocalStoragePath);
+    Directory.CreateDirectory(Path.Combine(basePath, claimId.ToString()));
+
+    var subClaim = user.FindFirst(JwtRegisteredClaimNames.Sub)?.Value;
+    Guid? userId = Guid.TryParse(subClaim, out var parsedUid) ? parsedUid : null;
+    var actorLabel = user.FindFirst(JwtRegisteredClaimNames.Email)?.Value
+        ?? user.FindFirst(JwtRegisteredClaimNames.Name)?.Value
+        ?? "officer";
+
+    await using var conn = await ds.OpenConnectionAsync(ct);
+    await using var tx = await conn.BeginTransactionAsync(ct);
+
+    await using (var cmd = new NpgsqlCommand("""
+        INSERT INTO claims (
+            id, external_claim_id, source, policy_number, network_hospital, claim_type,
+            status, stage, rule_version, next_attempt_at
+        )
+        VALUES (
+            @id, @extId, 'workbench', @policy, @network, @claimType,
+            'queued', 'queued', @ruleVersion, now()
+        );
+        """, conn, tx))
+    {
+        cmd.Parameters.AddWithValue("id", claimId);
+        cmd.Parameters.AddWithValue("extId", externalClaimId);
+        cmd.Parameters.AddWithValue("policy", policyNumber);
+        cmd.Parameters.AddWithValue("network", networkHospital);
+        cmd.Parameters.AddWithValue("claimType", claimType);
+        cmd.Parameters.AddWithValue("ruleVersion", activeRuleVersion);
+        await cmd.ExecuteNonQueryAsync(ct);
+    }
+
+    foreach (var file in form.Files)
+    {
+        var docId = Guid.NewGuid();
+        var safeName = Path.GetFileName(file.FileName).Replace(' ', '_');
+        var storageKey = Path.Combine(claimId.ToString(), $"{docId}_{safeName}");
+        var fullPath = Path.Combine(basePath, storageKey);
+
+        string sha256;
+        await using (var fs = new FileStream(fullPath, FileMode.Create, FileAccess.Write, FileShare.None, 65536, useAsync: true))
+        await using (var input = file.OpenReadStream())
+        {
+            await input.CopyToAsync(fs, ct);
+        }
+
+        await using (var fs = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, useAsync: true))
+        {
+            var hash = await System.Security.Cryptography.SHA256.HashDataAsync(fs, ct);
+            sha256 = Convert.ToHexStringLower(hash);
+        }
+
+        var mime = string.IsNullOrWhiteSpace(file.ContentType) ? "application/octet-stream" : file.ContentType;
+        await using var docCmd = new NpgsqlCommand("""
+            INSERT INTO claim_documents (
+                id, claim_id, submission_version, original_filename, mime_type,
+                file_size_bytes, file_sha256, storage_key, processing_status
+            )
+            VALUES (@docId, @claimId, 1, @filename, @mime, @size, @sha, @storageKey, 'pending');
+            """, conn, tx);
+        docCmd.Parameters.AddWithValue("docId", docId);
+        docCmd.Parameters.AddWithValue("claimId", claimId);
+        docCmd.Parameters.AddWithValue("filename", file.FileName);
+        docCmd.Parameters.AddWithValue("mime", mime);
+        docCmd.Parameters.AddWithValue("size", file.Length);
+        docCmd.Parameters.AddWithValue("sha", sha256);
+        docCmd.Parameters.AddWithValue("storageKey", storageKey);
+        await docCmd.ExecuteNonQueryAsync(ct);
+    }
+
+    await using (var auditCmd = new NpgsqlCommand("""
+        INSERT INTO audit_events (claim_id, actor_type, actor_user_id, actor_label, event_type, payload_json)
+        VALUES (@id, 'user', @userId, @actorLabel, 'workbench_claim_uploaded', @payload::jsonb);
+        """, conn, tx))
+    {
+        auditCmd.Parameters.AddWithValue("id", claimId);
+        auditCmd.Parameters.AddWithValue("userId", (object?)userId ?? DBNull.Value);
+        auditCmd.Parameters.AddWithValue("actorLabel", actorLabel);
+        auditCmd.Parameters.AddWithValue("payload", System.Text.Json.JsonSerializer.Serialize(new
+        {
+            external_claim_id = externalClaimId,
+            policy_number = policyNumber,
+            file_count = form.Files.Count
+        }));
+        await auditCmd.ExecuteNonQueryAsync(ct);
+    }
+
+    await tx.CommitAsync(ct);
+    return Results.Accepted($"/api/claims/{claimId}", new { id = claimId, external_claim_id = externalClaimId, status = "queued" });
+})
+.RequireAuthorization("OfficerOrAdmin");
+
+app.MapFallbackToFile("index.html");
 
 app.Run();
 
@@ -380,3 +1229,4 @@ static bool IsSafeExternalUrl(string rawUrl)
 }
 
 sealed record LoginRequest(string Email, string Password);
+sealed record OfficerDecisionRequest(string Decision, decimal PayableAmount, string? OverrideReason);

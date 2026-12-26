@@ -57,6 +57,22 @@ public sealed record EvalClaimComparison(
     [property: JsonPropertyName("fields_matched")] int FieldsMatched,
     [property: JsonPropertyName("fields_total")] int FieldsTotal);
 
+public sealed record ReAdjudicateResult(
+    [property: JsonPropertyName("claim_id")] Guid ClaimId,
+    [property: JsonPropertyName("external_claim_id")] string ExternalClaimId,
+    [property: JsonPropertyName("updated")] bool Updated,
+    [property: JsonPropertyName("skipped_manual_override")] bool SkippedManualOverride,
+    [property: JsonPropertyName("reason")] string Reason,
+    [property: JsonPropertyName("previous_decision_version")] int PreviousDecisionVersion,
+    [property: JsonPropertyName("decision_version")] int DecisionVersion,
+    [property: JsonPropertyName("previous_decision")] string? PreviousDecision,
+    [property: JsonPropertyName("decision")] string? Decision,
+    [property: JsonPropertyName("previous_payable")] decimal? PreviousPayable,
+    [property: JsonPropertyName("payable_amount")] decimal? PayableAmount,
+    [property: JsonPropertyName("previous_fraud_flags")] IReadOnlyList<string> PreviousFraudFlags,
+    [property: JsonPropertyName("fraud_flags")] IReadOnlyList<string> FraudFlags,
+    [property: JsonPropertyName("rule_version")] string RuleVersion);
+
 public sealed class EvalRunnerService
 {
     private static readonly JsonSerializerOptions JsonOptions = new()
@@ -81,7 +97,7 @@ public sealed class EvalRunnerService
         _adjudicationEngine = adjudicationEngine;
     }
 
-    public async Task<EvalRunSummary> RunAsync(string? ruleVersion = null, string? notes = null, CancellationToken ct = default)
+    public async Task<EvalRunSummary> RunAsync(string? ruleVersion = null, string? notes = null, bool persist = false, CancellationToken ct = default)
     {
         var activeRuleVersion = string.IsNullOrWhiteSpace(ruleVersion)
             ? (_config["ACTIVE_RULE_VERSION"] ?? "v1")
@@ -104,6 +120,28 @@ public sealed class EvalRunnerService
 
         var claimIds = indexEntries.Select(e => e.ClaimId).ToArray();
         var rules = await LoadRulesetAsync(activeRuleVersion, ct);
+
+        if (persist && claimIds.Length > 0)
+        {
+            var claimDbIds = new List<Guid>();
+            await using (var cmd = _dataSource.CreateCommand("""
+                SELECT id FROM claims WHERE external_claim_id = ANY($1)
+                """))
+            {
+                cmd.Parameters.AddWithValue(claimIds);
+                await using var reader = await cmd.ExecuteReaderAsync(ct);
+                while (await reader.ReadAsync(ct))
+                {
+                    claimDbIds.Add(reader.GetGuid(0));
+                }
+            }
+
+            foreach (var claimDbId in claimDbIds)
+            {
+                await ReAdjudicateClaimAsync(claimDbId, activeRuleVersion, forceOverride: false, ct);
+            }
+        }
+
         var actualMap = await LoadActualClaimsAsync(claimIds, rules, ct);
 
         var comparisons = new List<EvalClaimComparison>(indexEntries.Count);
@@ -247,6 +285,429 @@ public sealed class EvalRunnerService
         return results;
     }
 
+    public async Task<ReAdjudicateResult> ReAdjudicateClaimAsync(
+        Guid claimId,
+        string? ruleVersion = null,
+        bool forceOverride = false,
+        CancellationToken ct = default)
+    {
+        var activeRuleVersion = string.IsNullOrWhiteSpace(ruleVersion)
+            ? (_config["ACTIVE_RULE_VERSION"] ?? "v1")
+            : ruleVersion.Trim();
+
+        var rules = await LoadRulesetAsync(activeRuleVersion, ct);
+
+        await using var conn = await _dataSource.OpenConnectionAsync(ct);
+        await using var tx = await conn.BeginTransactionAsync(ct);
+
+        string externalClaimId;
+        int currentVersion;
+        string prevRuleVersion;
+        string? prevDecision;
+        decimal? prevPayable;
+        decimal? prevBilled;
+        string[] prevFraudFlags;
+        string extractedJson;
+        string? policyJson;
+        bool networkHospital;
+        string claimType;
+        string? fraudEvidenceJson;
+        string? overrideReason;
+
+        await using (var cmd = new NpgsqlCommand("""
+            SELECT external_claim_id, decision_version, rule_version, decision,
+                   billed_amount, payable_amount, fraud_flags,
+                   extracted_fields::text, policy_snapshot::text,
+                   network_hospital, claim_type, fraud_evidence::text,
+                   override_reason
+            FROM claims
+            WHERE id = @id
+            FOR UPDATE;
+            """, conn, tx))
+        {
+            cmd.Parameters.AddWithValue("id", claimId);
+            await using var r = await cmd.ExecuteReaderAsync(ct);
+            if (!await r.ReadAsync(ct))
+                throw new KeyNotFoundException($"Claim '{claimId}' not found.");
+
+            externalClaimId = r.GetString(0);
+            currentVersion = r.GetInt32(1);
+            prevRuleVersion = r.GetString(2);
+            prevDecision = r.IsDBNull(3) ? null : r.GetString(3);
+            prevBilled = r.IsDBNull(4) ? (decimal?)null : r.GetDecimal(4);
+            prevPayable = r.IsDBNull(5) ? (decimal?)null : r.GetDecimal(5);
+            prevFraudFlags = r.IsDBNull(6) ? [] : r.GetFieldValue<string[]>(6);
+            extractedJson = r.IsDBNull(7) ? "{}" : r.GetString(7);
+            policyJson = r.IsDBNull(8) ? null : r.GetString(8);
+            networkHospital = !r.IsDBNull(9) && r.GetBoolean(9);
+            claimType = r.IsDBNull(10) ? "inpatient" : r.GetString(10);
+            fraudEvidenceJson = r.IsDBNull(11) ? null : r.GetString(11);
+            overrideReason = r.IsDBNull(12) ? null : r.GetString(12);
+        }
+
+        Guid? latestCreatedBy = null;
+        await using (var cmd = new NpgsqlCommand("""
+            SELECT created_by
+            FROM claim_adjudications
+            WHERE claim_id = @id
+            ORDER BY decision_version DESC, created_at DESC
+            LIMIT 1;
+            """, conn, tx))
+        {
+            cmd.Parameters.AddWithValue("id", claimId);
+            var scalar = await cmd.ExecuteScalarAsync(ct);
+            if (scalar is Guid g)
+                latestCreatedBy = g;
+        }
+
+        var isManualOverride = latestCreatedBy.HasValue || !string.IsNullOrWhiteSpace(overrideReason);
+        if (isManualOverride && !forceOverride)
+        {
+            await tx.CommitAsync(ct);
+            return new ReAdjudicateResult(
+                ClaimId: claimId,
+                ExternalClaimId: externalClaimId,
+                Updated: false,
+                SkippedManualOverride: true,
+                Reason: "Skipped: latest adjudication is a manual officer override.",
+                PreviousDecisionVersion: currentVersion,
+                DecisionVersion: currentVersion,
+                PreviousDecision: prevDecision,
+                Decision: prevDecision,
+                PreviousPayable: prevPayable,
+                PayableAmount: prevPayable,
+                PreviousFraudFlags: prevFraudFlags,
+                FraudFlags: prevFraudFlags,
+                RuleVersion: prevRuleVersion);
+        }
+
+        var evalOutcome = EvaluateInMemory(claimId, extractedJson, policyJson, networkHospital, claimType, fraudEvidenceJson, rules);
+        if (evalOutcome is null)
+        {
+            await tx.CommitAsync(ct);
+            return new ReAdjudicateResult(
+                ClaimId: claimId,
+                ExternalClaimId: externalClaimId,
+                Updated: false,
+                SkippedManualOverride: false,
+                Reason: "Skipped: missing extracted_fields or policy_snapshot.",
+                PreviousDecisionVersion: currentVersion,
+                DecisionVersion: currentVersion,
+                PreviousDecision: prevDecision,
+                Decision: prevDecision,
+                PreviousPayable: prevPayable,
+                PayableAmount: prevPayable,
+                PreviousFraudFlags: prevFraudFlags,
+                FraudFlags: prevFraudFlags,
+                RuleVersion: prevRuleVersion);
+        }
+
+        var (fraudResult, adjResult) = evalOutcome.Value;
+        var newFraudFlags = (fraudResult.Flags ?? [])
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(f => f, StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+        var prevFraudNorm = prevFraudFlags
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(f => f, StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+
+        var changed =
+            !string.Equals(prevDecision, adjResult.Decision, StringComparison.OrdinalIgnoreCase) ||
+            prevPayable != adjResult.PayableAmount ||
+            !prevFraudNorm.SequenceEqual(newFraudFlags, StringComparer.OrdinalIgnoreCase) ||
+            !string.Equals(prevRuleVersion, activeRuleVersion, StringComparison.OrdinalIgnoreCase);
+
+        if (!changed && !forceOverride)
+        {
+            await tx.CommitAsync(ct);
+            return new ReAdjudicateResult(
+                ClaimId: claimId,
+                ExternalClaimId: externalClaimId,
+                Updated: false,
+                SkippedManualOverride: false,
+                Reason: "Unchanged: decision, payable_amount, fraud_flags, and rule_version match.",
+                PreviousDecisionVersion: currentVersion,
+                DecisionVersion: currentVersion,
+                PreviousDecision: prevDecision,
+                Decision: adjResult.Decision,
+                PreviousPayable: prevPayable,
+                PayableAmount: adjResult.PayableAmount,
+                PreviousFraudFlags: prevFraudFlags,
+                FraudFlags: newFraudFlags,
+                RuleVersion: activeRuleVersion);
+        }
+
+        var nextVersion = currentVersion + 1;
+        var newFraudEvidenceJson = JsonSerializer.Serialize(fraudResult.Evidence);
+
+        await using (var cmd = new NpgsqlCommand("""
+            UPDATE claims
+            SET decision = @decision,
+                billed_amount = @billed,
+                deducted_amount = @deducted,
+                payable_amount = @payable,
+                fraud_flags = @fraudFlags,
+                fraud_evidence = @fraudEvidence::jsonb,
+                rule_version = @ruleVersion,
+                decision_version = @version,
+                override_reason = NULL,
+                reviewed_by_user_id = NULL,
+                reviewed_at = NULL,
+                updated_at = now()
+            WHERE id = @id;
+            """, conn, tx))
+        {
+            cmd.Parameters.AddWithValue("id", claimId);
+            cmd.Parameters.AddWithValue("decision", adjResult.Decision);
+            cmd.Parameters.AddWithValue("billed", adjResult.BilledAmount);
+            cmd.Parameters.AddWithValue("deducted", adjResult.DeductedAmount);
+            cmd.Parameters.AddWithValue("payable", adjResult.PayableAmount);
+            cmd.Parameters.AddWithValue("fraudFlags", newFraudFlags);
+            cmd.Parameters.AddWithValue("fraudEvidence", newFraudEvidenceJson);
+            cmd.Parameters.AddWithValue("ruleVersion", activeRuleVersion);
+            cmd.Parameters.AddWithValue("version", nextVersion);
+            await cmd.ExecuteNonQueryAsync(ct);
+        }
+
+        var docMap = new Dictionary<string, Guid>(StringComparer.OrdinalIgnoreCase);
+        await using (var cmd = new NpgsqlCommand("""
+            SELECT id, original_filename FROM claim_documents WHERE claim_id = @id;
+            """, conn, tx))
+        {
+            cmd.Parameters.AddWithValue("id", claimId);
+            await using var r = await cmd.ExecuteReaderAsync(ct);
+            while (await r.ReadAsync(ct))
+            {
+                docMap[r.GetString(1)] = r.GetGuid(0);
+            }
+        }
+
+        await using (var delCmd = new NpgsqlCommand("DELETE FROM claim_line_items WHERE claim_id = @id;", conn, tx))
+        {
+            delCmd.Parameters.AddWithValue("id", claimId);
+            await delCmd.ExecuteNonQueryAsync(ct);
+        }
+
+        var snapshotItems = new List<object>(adjResult.LineItems.Count);
+        foreach (var li in adjResult.LineItems)
+        {
+            Guid? docId = null;
+            if (!string.IsNullOrWhiteSpace(li.DocumentFilename) && docMap.TryGetValue(li.DocumentFilename, out var mappedDocId))
+            {
+                docId = mappedDocId;
+            }
+
+            var ruleTraceJson = string.IsNullOrWhiteSpace(li.RuleTraceJson) ? "{}" : li.RuleTraceJson;
+            await using (var insCmd = new NpgsqlCommand("""
+                INSERT INTO claim_line_items (
+                    claim_id, document_id, source_page,
+                    description, charge_category, billed_amount, deducted_amount, payable_amount,
+                    deduction_rule_code, rule_trace_json,
+                    is_duplicate_within_claim, confidence
+                )
+                VALUES (
+                    @claimId, @docId, @sourcePage,
+                    @description, @category, @billed, @deducted, @payable,
+                    @ruleCode, @ruleTrace::jsonb,
+                    @isDuplicate, @confidence
+                );
+                """, conn, tx))
+            {
+                insCmd.Parameters.AddWithValue("claimId", claimId);
+                insCmd.Parameters.AddWithValue("docId", (object?)docId ?? DBNull.Value);
+                insCmd.Parameters.AddWithValue("sourcePage", li.SourcePage);
+                insCmd.Parameters.AddWithValue("description", li.Description);
+                insCmd.Parameters.AddWithValue("category", li.ChargeCategory);
+                insCmd.Parameters.AddWithValue("billed", li.BilledAmount);
+                insCmd.Parameters.AddWithValue("deducted", li.DeductedAmount);
+                insCmd.Parameters.AddWithValue("payable", li.PayableAmount);
+                insCmd.Parameters.AddWithValue("ruleCode", (object?)li.DeductionRuleCode ?? DBNull.Value);
+                insCmd.Parameters.AddWithValue("ruleTrace", ruleTraceJson);
+                insCmd.Parameters.AddWithValue("isDuplicate", li.IsDuplicateWithinClaim);
+                insCmd.Parameters.AddWithValue("confidence", (object?)li.Confidence ?? DBNull.Value);
+                await insCmd.ExecuteNonQueryAsync(ct);
+            }
+
+            snapshotItems.Add(new
+            {
+                description = li.Description,
+                charge_category = li.ChargeCategory,
+                billed_amount = li.BilledAmount,
+                deducted_amount = li.DeductedAmount,
+                payable_amount = li.PayableAmount,
+                deduction_rule_code = li.DeductionRuleCode
+            });
+        }
+
+        var lineItemsJson = JsonSerializer.Serialize(snapshotItems);
+        await using (var cmd = new NpgsqlCommand("""
+            INSERT INTO claim_adjudications (
+                claim_id, decision_version, rule_version, decision,
+                billed_amount, deducted_amount, payable_amount, line_items_json
+            )
+            VALUES (
+                @id, @version, @ruleVersion, @decision,
+                @billed, @deducted, @payable, @lineItemsJson::jsonb
+            );
+            """, conn, tx))
+        {
+            cmd.Parameters.AddWithValue("id", claimId);
+            cmd.Parameters.AddWithValue("version", nextVersion);
+            cmd.Parameters.AddWithValue("ruleVersion", activeRuleVersion);
+            cmd.Parameters.AddWithValue("decision", adjResult.Decision);
+            cmd.Parameters.AddWithValue("billed", adjResult.BilledAmount);
+            cmd.Parameters.AddWithValue("deducted", adjResult.DeductedAmount);
+            cmd.Parameters.AddWithValue("payable", adjResult.PayableAmount);
+            cmd.Parameters.AddWithValue("lineItemsJson", lineItemsJson);
+            await cmd.ExecuteNonQueryAsync(ct);
+        }
+
+        var auditPayload = JsonSerializer.Serialize(new
+        {
+            previous_decision_version = currentVersion,
+            decision_version = nextVersion,
+            previous_rule_version = prevRuleVersion,
+            new_rule_version = activeRuleVersion,
+            previous_decision = prevDecision,
+            new_decision = adjResult.Decision,
+            previous_payable = prevPayable,
+            new_payable = adjResult.PayableAmount,
+            previous_billed = prevBilled,
+            new_billed = adjResult.BilledAmount,
+            previous_fraud_flags = prevFraudFlags,
+            new_fraud_flags = newFraudFlags,
+            force_override = forceOverride
+        });
+
+        await using (var cmd = new NpgsqlCommand("""
+            INSERT INTO audit_events (claim_id, actor_type, actor_label, event_type, payload_json)
+            VALUES (@id, 'system', 'readjudication', 'claim_readjudicated', @payload::jsonb);
+            """, conn, tx))
+        {
+            cmd.Parameters.AddWithValue("id", claimId);
+            cmd.Parameters.AddWithValue("payload", auditPayload);
+            await cmd.ExecuteNonQueryAsync(ct);
+        }
+
+        var idempotencyKey = $"{claimId:N}:v{nextVersion}";
+        await using (var cmd = new NpgsqlCommand("""
+            INSERT INTO soap_sync_records (claim_id, decision_version, idempotency_key, soap_status, next_attempt_at)
+            VALUES (@id, @version, @idemKey, 'pending', now());
+            """, conn, tx))
+        {
+            cmd.Parameters.AddWithValue("id", claimId);
+            cmd.Parameters.AddWithValue("version", nextVersion);
+            cmd.Parameters.AddWithValue("idemKey", idempotencyKey);
+            await cmd.ExecuteNonQueryAsync(ct);
+        }
+
+        await tx.CommitAsync(ct);
+
+        return new ReAdjudicateResult(
+            ClaimId: claimId,
+            ExternalClaimId: externalClaimId,
+            Updated: true,
+            SkippedManualOverride: false,
+            Reason: forceOverride ? "Re-adjudicated (forced)." : "Re-adjudicated with updated results.",
+            PreviousDecisionVersion: currentVersion,
+            DecisionVersion: nextVersion,
+            PreviousDecision: prevDecision,
+            Decision: adjResult.Decision,
+            PreviousPayable: prevPayable,
+            PayableAmount: adjResult.PayableAmount,
+            PreviousFraudFlags: prevFraudFlags,
+            FraudFlags: newFraudFlags,
+            RuleVersion: activeRuleVersion);
+    }
+
+    private (FraudEvaluationResult Fraud, AdjudicationResult Adjudication)? EvaluateInMemory(
+        Guid claimId,
+        string extractedJson,
+        string? policyJson,
+        bool networkHospital,
+        string claimType,
+        string? fraudEvidenceJson,
+        RulesetConfig rules)
+    {
+        if (string.IsNullOrWhiteSpace(policyJson))
+            return null;
+
+        var extraction = JsonSerializer.Deserialize<ClaimExtractionResult>(extractedJson, JsonOptions);
+        var policySnapshot = JsonSerializer.Deserialize<PolicyMemberSnapshot>(policyJson, JsonOptions);
+        if (extraction is null || policySnapshot is null)
+            return null;
+
+        var lineItems = extraction.LineItems ?? [];
+        var docInputs = new List<FraudDocumentInput>();
+        if (extraction.Documents is not null)
+        {
+            foreach (var doc in extraction.Documents)
+            {
+                var docLines = doc.LineItems is { Count: > 0 }
+                    ? doc.LineItems.Select(li => li.BilledAmount).ToList()
+                    : lineItems
+                        .Where(li => string.Equals(li.DocumentFilename, doc.DocumentFilename, StringComparison.OrdinalIgnoreCase))
+                        .Select(li => li.BilledAmount)
+                        .ToList();
+
+                docInputs.Add(new FraudDocumentInput(
+                    DocumentFilename: doc.DocumentFilename,
+                    AdmissionDate: PostgresFraudDetectionService.ParseDate(doc.AdmissionDate),
+                    DischargeDate: PostgresFraudDetectionService.ParseDate(doc.DischargeDate),
+                    PatientName: doc.PatientName,
+                    PatientAge: doc.PatientAge,
+                    BillNumber: doc.BillNumber,
+                    PrintedBillTotal: doc.PrintedBillTotal,
+                    LineItemAmounts: docLines));
+            }
+        }
+
+        var crossClaimMatches = ExtractDuplicateBillMatches(fraudEvidenceJson);
+        var fraudResult = _fraudDetector.Evaluate(new FraudEvaluationInput(
+            ExtractedPatientName: extraction.PatientName,
+            ExtractedPatientAge: extraction.PatientAge,
+            MergedAdmissionDate: PostgresFraudDetectionService.ParseDate(extraction.AdmissionDate),
+            MergedDischargeDate: PostgresFraudDetectionService.ParseDate(extraction.DischargeDate),
+            ClaimPrintedBillTotal: extraction.PrintedBillTotal,
+            ClaimLineItemsSum: lineItems.Sum(li => Math.Max(0m, li.BilledAmount)),
+            PolicyPatientName: policySnapshot.PatientName,
+            PolicyPatientAge: policySnapshot.Age,
+            Documents: docInputs,
+            CrossClaimMatches: crossClaimMatches));
+
+        var lineInputs = lineItems
+            .Select(li => new AdjudicationLineItemInput(
+                Description: li.Description,
+                ChargeCategory: li.ChargeCategory,
+                BilledAmount: li.BilledAmount,
+                IsNonPayable: li.IsNonPayable,
+                BillKey: li.BillKey,
+                DocumentFilename: li.DocumentFilename,
+                SourcePage: li.SourcePage,
+                Confidence: li.Confidence))
+            .ToList();
+
+        var adjResult = _adjudicationEngine.Adjudicate(new AdjudicationInput(
+            Plan: policySnapshot.Plan ?? string.Empty,
+            Age: policySnapshot.Age ?? extraction.PatientAge ?? 0,
+            SumInsured: policySnapshot.SumInsured ?? 0m,
+            PolicyStartDate: policySnapshot.PolicyStartDate,
+            AdmissionDate: PostgresFraudDetectionService.ParseDate(extraction.AdmissionDate),
+            DischargeDate: PostgresFraudDetectionService.ParseDate(extraction.DischargeDate),
+            Diagnosis: extraction.PrimaryDiagnosis,
+            LineItems: lineInputs,
+            ClaimType: claimType,
+            Network: networkHospital,
+            RoomCategory: extraction.RoomCategory,
+            LengthOfStayDays: extraction.LengthOfStayDays,
+            FraudFlags: fraudResult.Flags,
+            FraudReasons: fraudResult.Reasons,
+            ClaimId: claimId.ToString()), rules);
+
+        return (fraudResult, adjResult);
+    }
+
     private async Task<RulesetConfig> LoadRulesetAsync(string ruleVersion, CancellationToken ct)
     {
         await using var cmd = _dataSource.CreateCommand("""
@@ -308,84 +769,12 @@ public sealed class EvalRunnerService
 
             // Re-run fraud detection & deterministic adjudication in-memory from stored extraction + policy snapshot.
             // Never mutates claims, claim_adjudications, claim_line_items, or soap_sync_records.
-            if (!string.IsNullOrWhiteSpace(policyJson))
+            var evalOutcome = EvaluateInMemory(claimId, extractedJson, policyJson, networkHospital, claimType, fraudEvidenceJson, rules);
+            if (evalOutcome is not null)
             {
-                var extraction = JsonSerializer.Deserialize<ClaimExtractionResult>(extractedJson, JsonOptions);
-                var policySnapshot = JsonSerializer.Deserialize<PolicyMemberSnapshot>(policyJson, JsonOptions);
-
-                if (extraction is not null && policySnapshot is not null)
-                {
-                    var lineItems = extraction.LineItems ?? [];
-                    var docInputs = new List<FraudDocumentInput>();
-                    if (extraction.Documents is not null)
-                    {
-                        foreach (var doc in extraction.Documents)
-                        {
-                            var docLines = doc.LineItems is { Count: > 0 }
-                                ? doc.LineItems.Select(li => li.BilledAmount).ToList()
-                                : lineItems
-                                    .Where(li => string.Equals(li.DocumentFilename, doc.DocumentFilename, StringComparison.OrdinalIgnoreCase))
-                                    .Select(li => li.BilledAmount)
-                                    .ToList();
-
-                            docInputs.Add(new FraudDocumentInput(
-                                DocumentFilename: doc.DocumentFilename,
-                                AdmissionDate: PostgresFraudDetectionService.ParseDate(doc.AdmissionDate),
-                                DischargeDate: PostgresFraudDetectionService.ParseDate(doc.DischargeDate),
-                                PatientName: doc.PatientName,
-                                PatientAge: doc.PatientAge,
-                                BillNumber: doc.BillNumber,
-                                PrintedBillTotal: doc.PrintedBillTotal,
-                                LineItemAmounts: docLines));
-                        }
-                    }
-
-                    var crossClaimMatches = ExtractDuplicateBillMatches(fraudEvidenceJson);
-                    var fraudResult = _fraudDetector.Evaluate(new FraudEvaluationInput(
-                        ExtractedPatientName: extraction.PatientName,
-                        ExtractedPatientAge: extraction.PatientAge,
-                        MergedAdmissionDate: PostgresFraudDetectionService.ParseDate(extraction.AdmissionDate),
-                        MergedDischargeDate: PostgresFraudDetectionService.ParseDate(extraction.DischargeDate),
-                        ClaimPrintedBillTotal: extraction.PrintedBillTotal,
-                        ClaimLineItemsSum: lineItems.Sum(li => Math.Max(0m, li.BilledAmount)),
-                        PolicyPatientName: policySnapshot.PatientName,
-                        PolicyPatientAge: policySnapshot.Age,
-                        Documents: docInputs,
-                        CrossClaimMatches: crossClaimMatches));
-
-                    var lineInputs = lineItems
-                        .Select(li => new AdjudicationLineItemInput(
-                            Description: li.Description,
-                            ChargeCategory: li.ChargeCategory,
-                            BilledAmount: li.BilledAmount,
-                            IsNonPayable: li.IsNonPayable,
-                            BillKey: li.BillKey,
-                            DocumentFilename: li.DocumentFilename,
-                            SourcePage: li.SourcePage,
-                            Confidence: li.Confidence))
-                        .ToList();
-
-                    var adjResult = _adjudicationEngine.Adjudicate(new AdjudicationInput(
-                        Plan: policySnapshot.Plan ?? string.Empty,
-                        Age: policySnapshot.Age ?? extraction.PatientAge ?? 0,
-                        SumInsured: policySnapshot.SumInsured ?? 0m,
-                        PolicyStartDate: policySnapshot.PolicyStartDate,
-                        AdmissionDate: PostgresFraudDetectionService.ParseDate(extraction.AdmissionDate),
-                        DischargeDate: PostgresFraudDetectionService.ParseDate(extraction.DischargeDate),
-                        Diagnosis: extraction.PrimaryDiagnosis,
-                        LineItems: lineInputs,
-                        ClaimType: claimType,
-                        Network: networkHospital,
-                        RoomCategory: extraction.RoomCategory,
-                        LengthOfStayDays: extraction.LengthOfStayDays,
-                        FraudFlags: fraudResult.Flags,
-                        FraudReasons: fraudResult.Reasons,
-                        ClaimId: claimId.ToString()), rules);
-
-                    decision = adjResult.Decision;
-                    payable = adjResult.PayableAmount;
-                    billed = adjResult.BilledAmount;
-                }
+                decision = evalOutcome.Value.Adjudication.Decision;
+                payable = evalOutcome.Value.Adjudication.PayableAmount;
+                billed = evalOutcome.Value.Adjudication.BilledAmount;
             }
 
             map[externalId] = new ActualClaimRow(decision, payable, billed, patientName, admissionDate, dischargeDate, diagnosis);
