@@ -89,6 +89,7 @@ builder.Services
     .AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
     .AddJwtBearer(options =>
     {
+        options.MapInboundClaims = false;
 #if DEBUG
         options.RequireHttpsMetadata = false;
 #else
