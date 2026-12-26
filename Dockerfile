@@ -1,4 +1,12 @@
-# Stage 1: Build & publish .NET 11 backend (non-CPM)
+# Stage 1: Build React 19 + Vite frontend
+FROM docker.io/library/node:26-alpine AS frontend-build
+WORKDIR /src/frontend
+COPY frontend/package.json frontend/package-lock.json ./
+RUN npm ci
+COPY frontend/ ./
+RUN npm run build
+
+# Stage 2: Build & publish .NET 11 backend (non-CPM)
 FROM mcr.microsoft.com/dotnet/sdk:11.0 AS backend-build
 WORKDIR /src
 COPY Directory.Build.props ./
@@ -9,6 +17,7 @@ COPY src/StarrDrishti.Api/StarrDrishti.Api.csproj src/StarrDrishti.Api/
 RUN dotnet restore src/StarrDrishti.Api/StarrDrishti.Api.csproj
 
 COPY src/ src/
+COPY --from=frontend-build /src/src/StarrDrishti.Api/wwwroot src/StarrDrishti.Api/wwwroot
 COPY rules/ rules/
 COPY policies/ policies/
 COPY db/ db/
@@ -19,7 +28,7 @@ RUN dotnet publish src/StarrDrishti.Api/StarrDrishti.Api.csproj \
     -o /app/publish \
     --no-restore
 
-# Stage 2: Runtime image with curl for Docker Compose --wait healthcheck
+# Stage 3: Runtime image with curl for Docker Compose --wait healthcheck
 FROM mcr.microsoft.com/dotnet/aspnet:11.0 AS runtime
 WORKDIR /app
 
