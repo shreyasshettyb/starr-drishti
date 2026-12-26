@@ -11,8 +11,14 @@ namespace StarrDrishti.Infrastructure.Soap;
 
 public sealed class SoapResilienceHandler : DelegatingHandler
 {
-    private static readonly TimeSpan PerAttemptTimeout = TimeSpan.FromSeconds(20);
+    private static readonly TimeSpan PerAttemptTimeout = TimeSpan.FromSeconds(30);
     private const int MaxRetries = 2;
+    private readonly ILogger<SoapResilienceHandler>? _logger;
+
+    public SoapResilienceHandler(ILogger<SoapResilienceHandler>? logger = null)
+    {
+        _logger = logger;
+    }
 
     protected override async Task<HttpResponseMessage> SendAsync(
         HttpRequestMessage request,
@@ -22,6 +28,9 @@ public sealed class SoapResilienceHandler : DelegatingHandler
             ? null
             : await request.Content.ReadAsByteArrayAsync(cancellationToken);
         var contentType = request.Content?.Headers.ContentType;
+        var soapAction = request.Headers.TryGetValues("SOAPAction", out var actions)
+            ? string.Join(",", actions)
+            : "unknown";
 
         Exception? lastException = null;
 
@@ -30,12 +39,16 @@ public sealed class SoapResilienceHandler : DelegatingHandler
             using var attemptRequest = CloneRequest(request, bufferedContent, contentType);
             using var attemptCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             attemptCts.CancelAfter(PerAttemptTimeout);
+            var sw = Stopwatch.StartNew();
 
             try
             {
                 var response = await base.SendAsync(attemptRequest, attemptCts.Token);
                 if ((int)response.StatusCode >= 500 && attempt < MaxRetries)
                 {
+                    _logger?.LogWarning(
+                        "SOAP {SoapAction} to {Uri} returned HTTP {StatusCode} on attempt {Attempt}/{MaxAttempts} after {ElapsedMs} ms; retrying.",
+                        soapAction, request.RequestUri, (int)response.StatusCode, attempt + 1, MaxRetries + 1, sw.ElapsedMilliseconds);
                     response.Dispose();
                     await Task.Delay(GetBackoffDelay(attempt), cancellationToken);
                     continue;
@@ -43,20 +56,35 @@ public sealed class SoapResilienceHandler : DelegatingHandler
 
                 return response;
             }
-            catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested && attempt < MaxRetries)
+            catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
             {
-                lastException = ex;
-                await Task.Delay(GetBackoffDelay(attempt), cancellationToken);
+                lastException = new TimeoutException(
+                    $"SOAP {soapAction} to {request.RequestUri} timed out after {sw.ElapsedMilliseconds} ms (limit {PerAttemptTimeout.TotalSeconds:0}s).",
+                    ex);
+                _logger?.LogWarning(
+                    "SOAP {SoapAction} to {Uri} timed out on attempt {Attempt}/{MaxAttempts} after {ElapsedMs} ms (limit {TimeoutSec}s).",
+                    soapAction, request.RequestUri, attempt + 1, MaxRetries + 1, sw.ElapsedMilliseconds, PerAttemptTimeout.TotalSeconds);
+                if (attempt < MaxRetries)
+                {
+                    await Task.Delay(GetBackoffDelay(attempt), cancellationToken);
+                }
             }
-            catch (HttpRequestException ex) when (attempt < MaxRetries)
+            catch (HttpRequestException ex)
             {
                 lastException = ex;
-                await Task.Delay(GetBackoffDelay(attempt), cancellationToken);
+                _logger?.LogWarning(
+                    ex,
+                    "SOAP {SoapAction} to {Uri} failed on attempt {Attempt}/{MaxAttempts} after {ElapsedMs} ms.",
+                    soapAction, request.RequestUri, attempt + 1, MaxRetries + 1, sw.ElapsedMilliseconds);
+                if (attempt < MaxRetries)
+                {
+                    await Task.Delay(GetBackoffDelay(attempt), cancellationToken);
+                }
             }
         }
 
         throw new HttpRequestException(
-            $"SOAP request to {request.RequestUri} failed after {MaxRetries + 1} attempts.",
+            $"SOAP {soapAction} request to {request.RequestUri} failed after {MaxRetries + 1} attempts: {lastException?.Message}",
             lastException);
     }
 
