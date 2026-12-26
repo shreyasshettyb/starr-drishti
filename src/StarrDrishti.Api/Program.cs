@@ -1,4 +1,6 @@
+using System.IdentityModel.Tokens.Jwt;
 using System.Net;
+using System.Security.Claims;
 using System.Text;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.IdentityModel.Tokens;
@@ -11,6 +13,7 @@ using StarrDrishti.Infrastructure.Adjudication;
 using StarrDrishti.Infrastructure.Ai;
 using StarrDrishti.Infrastructure.Evals;
 using StarrDrishti.Infrastructure.Persistence;
+using StarrDrishti.Infrastructure.Security;
 using StarrDrishti.Infrastructure.Soap;
 using StarrDrishti.Infrastructure.Storage;
 using StarrDrishti.Infrastructure.Workers;
@@ -109,7 +112,7 @@ builder.Services.AddAuthorization(options =>
 {
     options.AddPolicy("OfficerOrAdmin", policy =>
         policy.RequireAuthenticatedUser()
-              .RequireRole("officer", "senior_officer", "admin"));
+              .RequireRole("officer", "supervisor", "senior_officer", "admin"));
 });
 
 // CORS (explicit allow-list, no wildcard with credentials)
@@ -175,6 +178,67 @@ if (args.Contains("--migrate-only", StringComparer.OrdinalIgnoreCase))
 var activeRuleVersion = app.Configuration["ACTIVE_RULE_VERSION"] ?? "v1";
 var evalHookEnabled = string.Equals(
     app.Configuration["ENABLE_EVAL_HOOK"], "true", StringComparison.OrdinalIgnoreCase);
+
+// Zone 2 Auth: Login endpoint (issues HS256 JWT)
+app.MapPost("/api/auth/login", async (
+    LoginRequest req,
+    NpgsqlDataSource ds,
+    CancellationToken ct) =>
+{
+    if (string.IsNullOrWhiteSpace(req.Email) || string.IsNullOrWhiteSpace(req.Password))
+        return Results.BadRequest(new { error = "email and password are required." });
+
+    await using var conn = await ds.OpenConnectionAsync(ct);
+    await using var cmd = new NpgsqlCommand("""
+        SELECT id, email, display_name, role, password_hash
+        FROM users
+        WHERE lower(email) = lower(@email) AND is_active = TRUE
+        LIMIT 1;
+        """, conn);
+    cmd.Parameters.AddWithValue("email", req.Email.Trim());
+
+    await using var reader = await cmd.ExecuteReaderAsync(ct);
+    if (!await reader.ReadAsync(ct))
+        return Results.Unauthorized();
+
+    var userId = reader.GetGuid(0);
+    var email = reader.GetString(1);
+    var displayName = reader.GetString(2);
+    var role = reader.GetString(3);
+    var passwordHash = reader.GetString(4);
+
+    if (!PasswordHasher.Verify(req.Password, passwordHash))
+        return Results.Unauthorized();
+
+    var expiresAt = DateTimeOffset.UtcNow.AddHours(2);
+    var claims = new[]
+    {
+        new Claim(JwtRegisteredClaimNames.Sub, userId.ToString()),
+        new Claim(JwtRegisteredClaimNames.Email, email),
+        new Claim(JwtRegisteredClaimNames.Name, displayName),
+        new Claim("role", role),
+        new Claim(JwtRegisteredClaimNames.Jti, Guid.NewGuid().ToString("N"))
+    };
+
+    var creds = new SigningCredentials(signingKey, SecurityAlgorithms.HmacSha256);
+    var jwt = new JwtSecurityToken(
+        issuer: jwtIssuer,
+        audience: jwtAudience,
+        claims: claims,
+        notBefore: DateTime.UtcNow,
+        expires: expiresAt.UtcDateTime,
+        signingCredentials: creds);
+
+    var token = new JwtSecurityTokenHandler().WriteToken(jwt);
+
+    return Results.Ok(new
+    {
+        access_token = token,
+        token_type = "Bearer",
+        expires_in = 7200,
+        user = new { id = userId, email, display_name = displayName, role }
+    });
+});
 
 // Health check (used by Docker Compose --wait and OCI uptime monitor)
 app.MapGet("/api/health", async (NpgsqlDataSource ds, CancellationToken ct) =>
@@ -313,3 +377,5 @@ static bool IsSafeExternalUrl(string rawUrl)
 
     return true;
 }
+
+sealed record LoginRequest(string Email, string Password);
