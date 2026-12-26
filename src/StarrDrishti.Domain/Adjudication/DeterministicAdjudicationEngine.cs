@@ -300,27 +300,21 @@ public sealed class DeterministicAdjudicationEngine
                 clauses.Add(plan.Clauses.Proportionate);
                 nonMinorClauseApplied = true;
 
-                decimal propBeforeTotal = 0m;
-                decimal nonPropTotal = 0m;
                 foreach (var w in workingItems.Where(w => !w.IsDuplicate && w.Payable > 0m))
                 {
                     if (!propCategories.Contains(w.Category) && w.Category != "icu")
-                    {
-                        nonPropTotal += w.Payable;
                         continue;
-                    }
 
                     var before = w.Payable;
-                    propBeforeTotal += before;
-                    w.Payable = (before * propNum.Value) / propDen.Value;
+                    w.Payable = Round((before * propNum.Value) / propDen.Value);
                     var ruleCode = IsRoomOrIcuCategory(w.Category) ? "ROOM_CAP_4_1" : "PROPORTIONATE_4_2";
                     w.RuleCode ??= ruleCode;
                     w.Steps.Add($"{ruleCode}:factor={factor.Value:0.######}:{before:0.##}->{w.Payable:0.##}");
                 }
 
-                // Compute exact claim-level proportionate subtotal using full numerator/denominator
-                // so repeating decimals (e.g. .4999999... vs .5) don't lose ₹1 on final rounding.
-                subtotalAfterProportionate = nonPropTotal + (propBeforeTotal * propNum.Value) / propDen.Value;
+                // Round each proportionate line item to currency precision before summing so the
+                // claim header reconciles exactly with SUM(claim_line_items.payable_amount).
+                subtotalAfterProportionate = workingItems.Where(w => !w.IsDuplicate).Sum(w => w.Payable);
             }
         }
 
