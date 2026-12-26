@@ -575,7 +575,8 @@ app.MapGet("/api/claims", async (
             c.created_at,
             c.claim_type,
             c.network_hospital,
-            c.decision_reason
+            c.decision_reason,
+            c.rule_version
         FROM claims c
         {whereSql}
         ORDER BY c.created_at DESC
@@ -602,7 +603,8 @@ app.MapGet("/api/claims", async (
             claim_type = reader.IsDBNull(11) ? "inpatient" : reader.GetString(11),
             network_hospital = reader.IsDBNull(12) ? (bool?)null : reader.GetBoolean(12),
             effective_network_hospital = reader.IsDBNull(12) ? (bool?)null : reader.GetBoolean(12),
-            decision_reason = reader.IsDBNull(13) ? null : reader.GetString(13)
+            decision_reason = reader.IsDBNull(13) ? null : reader.GetString(13),
+            rule_version = reader.IsDBNull(14) ? "v1" : reader.GetString(14)
         });
     }
 

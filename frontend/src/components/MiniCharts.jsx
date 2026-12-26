@@ -9,7 +9,134 @@ function fmtCompactInr(v) {
 }
 
 /**
- * Pure SVG Donut chart for decision distribution.
+ * Clean grouped bar chart showing Billed vs Payable split by Category/Type & Rule Version.
+ */
+export function ClaimsOverviewBarChart({ claims }) {
+  const { rows, maxBilled, totalBilled, totalPayable, payoutPct } = useMemo(() => {
+    const groups = [
+      { key: 'inpatient', label: 'Inpatient', billed: 0, payable: 0, count: 0 },
+      { key: 'daycare', label: 'Day-care', billed: 0, payable: 0, count: 0 },
+      { key: 'v1', label: 'Rule v1', billed: 0, payable: 0, count: 0 },
+      { key: 'v2', label: 'Rule v2', billed: 0, payable: 0, count: 0 },
+      { key: 'network', label: 'Network', billed: 0, payable: 0, count: 0 },
+      { key: 'nonnet', label: 'Non-Net', billed: 0, payable: 0, count: 0 },
+    ];
+    let bSum = 0;
+    let pSum = 0;
+    for (const c of claims) {
+      const b = Number(c.billed_amount || 0);
+      const p = Number(c.payable_amount || 0);
+      bSum += b;
+      pSum += p;
+      const isDc = String(c.claim_type || '').toLowerCase() === 'daycare';
+      const tIdx = isDc ? 1 : 0;
+      groups[tIdx].billed += b;
+      groups[tIdx].payable += p;
+      groups[tIdx].count += 1;
+
+      const isV2 = String(c.rule_version || '').toLowerCase() === 'v2';
+      const rIdx = isV2 ? 3 : 2;
+      groups[rIdx].billed += b;
+      groups[rIdx].payable += p;
+      groups[rIdx].count += 1;
+
+      const eff = c.effective_network_hospital ?? c.network_hospital;
+      if (eff === true) {
+        groups[4].billed += b;
+        groups[4].payable += p;
+        groups[4].count += 1;
+      } else if (eff === false) {
+        groups[5].billed += b;
+        groups[5].payable += p;
+        groups[5].count += 1;
+      }
+    }
+    const maxB = Math.max(...groups.map((g) => g.billed), 1);
+    return {
+      rows: groups,
+      maxBilled: maxB,
+      totalBilled: bSum,
+      totalPayable: pSum,
+      payoutPct: bSum > 0 ? (pSum / bSum) * 100 : 0,
+    };
+  }, [claims]);
+
+  return (
+    <div className="panel p-5 flex flex-col justify-between h-full">
+      <div className="flex flex-wrap items-start justify-between gap-2 mb-5">
+        <div>
+          <h3 className="text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>
+            Claims Exposure Overview
+          </h3>
+          <p className="text-xs mt-0.5" style={{ color: 'var(--text-muted)' }}>
+            Billed vs Payable across claim type, rule version, and network status
+          </p>
+        </div>
+        <div className="flex items-center gap-4 text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="h-2.5 w-2.5 rounded-sm" style={{ backgroundColor: 'var(--border-strong)' }} />
+            Billed
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="h-2.5 w-2.5 rounded-sm" style={{ backgroundColor: 'var(--accent)' }} />
+            Payable
+          </span>
+        </div>
+      </div>
+
+      {/* Vertical grouped columns */}
+      <div className="grid grid-cols-6 gap-3 items-end h-40 pt-2 border-b" style={{ borderColor: 'var(--border-subtle)' }}>
+        {rows.map((g) => {
+          const bH = Math.max(g.billed > 0 ? 6 : 0, (g.billed / maxBilled) * 100);
+          const pH = Math.max(g.payable > 0 ? 6 : 0, (g.payable / maxBilled) * 100);
+          return (
+            <div key={g.key} className="flex flex-col items-center h-full justify-end group">
+              <div className="flex items-end justify-center gap-1.5 w-full h-full px-1">
+                <div
+                  title={`${g.label} Billed (${g.count}): ${fmtCompactInr(g.billed)}`}
+                  className="w-3 sm:w-4 rounded-t-sm transition-all duration-300"
+                  style={{ height: `${bH}%`, backgroundColor: 'var(--border-strong)' }}
+                />
+                <div
+                  title={`${g.label} Payable (${g.count}): ${fmtCompactInr(g.payable)}`}
+                  className="w-3 sm:w-4 rounded-t-sm transition-all duration-300"
+                  style={{ height: `${pH}%`, backgroundColor: 'var(--accent)' }}
+                />
+              </div>
+            </div>
+          );
+        })}
+      </div>
+      <div className="grid grid-cols-6 gap-3 pt-2 text-center">
+        {rows.map((g) => (
+          <div key={`${g.key}-lbl`}>
+            <div className="text-[11px] font-medium truncate" style={{ color: 'var(--text-secondary)' }}>{g.label}</div>
+            <div className="font-mono-num text-[10px]" style={{ color: 'var(--text-faint)' }}>{g.count}</div>
+          </div>
+        ))}
+      </div>
+
+      <div className="mt-4 pt-3 border-t flex flex-wrap items-center justify-between gap-2 text-xs" style={{ borderColor: 'var(--border-subtle)' }}>
+        <div className="flex items-center gap-5">
+          <div>
+            <span style={{ color: 'var(--text-muted)' }}>Total Billed: </span>
+            <strong className="font-mono-num" style={{ color: 'var(--text-primary)' }}>{fmtCompactInr(totalBilled)}</strong>
+          </div>
+          <div>
+            <span style={{ color: 'var(--text-muted)' }}>Total Payable: </span>
+            <strong className="font-mono-num" style={{ color: 'var(--success-text)' }}>{fmtCompactInr(totalPayable)}</strong>
+          </div>
+        </div>
+        <span className="font-mono-num text-[11px] font-semibold" style={{ color: 'var(--accent-text)' }}>
+          {payoutPct.toFixed(1)}% payout ratio
+        </span>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * Clean donut chart for decision distribution.
  */
 export function DecisionDonutChart({ claims }) {
   const { segments, total } = useMemo(() => {
@@ -20,47 +147,45 @@ export function DecisionDonutChart({ claims }) {
       else counts.pending += 1;
     }
     const items = [
-      { key: 'approve', label: 'Approve', value: counts.approve, color: 'var(--success)' },
+      { key: 'approve', label: 'Approved', value: counts.approve, color: 'var(--success)' },
       { key: 'partial', label: 'Partial', value: counts.partial, color: 'var(--warning)' },
       { key: 'query', label: 'Query', value: counts.query, color: 'var(--info)' },
-      { key: 'reject', label: 'Reject', value: counts.reject, color: 'var(--danger)' },
-      { key: 'pending', label: 'Pending', value: counts.pending, color: 'var(--text-faint)' },
+      { key: 'reject', label: 'Rejected', value: counts.reject, color: 'var(--danger)' },
+      { key: 'pending', label: 'Pending', value: counts.pending, color: 'var(--border-strong)' },
     ].filter((x) => x.value > 0);
-    const sum = items.reduce((acc, x) => acc + x.value, 0);
-    return { segments: items, total: sum };
+    return { segments: items, total: items.reduce((acc, x) => acc + x.value, 0) };
   }, [claims]);
 
   const radius = 38;
-  const stroke = 11;
+  const stroke = 12;
   const circumference = 2 * Math.PI * radius;
   let offset = 0;
 
   return (
-    <div className="card-surface p-4 flex flex-col justify-between">
-      <div className="flex items-center justify-between mb-3">
-        <span className="text-xs font-semibold" style={{ color: 'var(--text-primary)' }}>
-          Decision Mix
-        </span>
-        <span className="font-mono-num text-[11px]" style={{ color: 'var(--text-muted)' }}>
-          {total} claims
+    <div className="panel p-5 flex flex-col justify-between h-full">
+      <div className="flex items-start justify-between mb-4">
+        <div>
+          <h3 className="text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>
+            Decision Breakdown
+          </h3>
+          <p className="text-xs mt-0.5" style={{ color: 'var(--text-muted)' }}>
+            Current queue outcomes
+          </p>
+        </div>
+        <span className="font-mono-num text-xs" style={{ color: 'var(--text-muted)' }}>
+          {total} total
         </span>
       </div>
+
       {total === 0 ? (
-        <div className="py-6 text-center text-xs" style={{ color: 'var(--text-muted)' }}>
-          No claims to visualize
+        <div className="py-10 text-center text-xs" style={{ color: 'var(--text-muted)' }}>
+          No claims in view
         </div>
       ) : (
-        <div className="flex items-center gap-4">
-          <div className="relative h-24 w-24 shrink-0">
+        <div className="flex flex-col items-center gap-4">
+          <div className="relative h-32 w-32 shrink-0">
             <svg viewBox="0 0 100 100" className="h-full w-full -rotate-90">
-              <circle
-                cx="50"
-                cy="50"
-                r={radius}
-                fill="none"
-                stroke="var(--border-subtle)"
-                strokeWidth={stroke}
-              />
+              <circle cx="50" cy="50" r={radius} fill="none" stroke="var(--bg-elevated)" strokeWidth={stroke} />
               {segments.map((seg) => {
                 const dash = (seg.value / total) * circumference;
                 const currentOffset = offset;
@@ -74,9 +199,8 @@ export function DecisionDonutChart({ claims }) {
                     fill="none"
                     stroke={seg.color}
                     strokeWidth={stroke}
-                    strokeDasharray={`${Math.max(dash - 1.2, 0.5)} ${circumference}`}
+                    strokeDasharray={`${Math.max(dash - 1, 0.5)} ${circumference}`}
                     strokeDashoffset={-currentOffset}
-                    strokeLinecap="butt"
                   >
                     <title>{`${seg.label}: ${seg.value} (${Math.round((seg.value / total) * 100)}%)`}</title>
                   </circle>
@@ -84,25 +208,26 @@ export function DecisionDonutChart({ claims }) {
               })}
             </svg>
             <div className="absolute inset-0 flex flex-col items-center justify-center">
-              <span className="font-mono-num text-base font-bold leading-none" style={{ color: 'var(--text-primary)' }}>
+              <span className="font-mono-num text-xl font-bold leading-none" style={{ color: 'var(--text-primary)' }}>
                 {total}
               </span>
-              <span className="mt-0.5 text-[10px]" style={{ color: 'var(--text-muted)' }}>
-                total
+              <span className="mt-1 text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                claims
               </span>
             </div>
           </div>
-          <div className="flex-1 space-y-1.5 min-w-0">
+
+          <div className="w-full space-y-1.5">
             {segments.map((seg) => {
               const pct = Math.round((seg.value / total) * 100);
               return (
-                <div key={seg.key} className="flex items-center justify-between gap-2 text-xs">
-                  <span className="flex items-center gap-1.5 truncate" style={{ color: 'var(--text-secondary)' }}>
-                    <span className="h-2 w-2 shrink-0 rounded-full" style={{ backgroundColor: seg.color }} />
+                <div key={seg.key} className="flex items-center justify-between text-xs">
+                  <span className="flex items-center gap-2" style={{ color: 'var(--text-secondary)' }}>
+                    <span className="h-2 w-2 rounded-full" style={{ backgroundColor: seg.color }} />
                     {seg.label}
                   </span>
-                  <span className="font-mono-num text-[11px] shrink-0" style={{ color: 'var(--text-muted)' }}>
-                    <strong style={{ color: 'var(--text-primary)' }}>{seg.value}</strong> ({pct}%)
+                  <span className="font-mono-num text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                    <strong style={{ color: 'var(--text-primary)' }}>{seg.value}</strong> · {pct}%
                   </span>
                 </div>
               );
@@ -110,195 +235,6 @@ export function DecisionDonutChart({ claims }) {
           </div>
         </div>
       )}
-    </div>
-  );
-}
-
-/**
- * Pure CSS grouped bar chart comparing Billed vs Payable by Claim Type & Rule Version.
- */
-export function FinancialExposureChart({ claims }) {
-  const stats = useMemo(() => {
-    let totalBilled = 0;
-    let totalPayable = 0;
-    const byType = {
-      inpatient: { label: 'Inpatient', billed: 0, payable: 0, count: 0 },
-      daycare: { label: 'Day-care', billed: 0, payable: 0, count: 0 },
-    };
-    for (const c of claims) {
-      const b = Number(c.billed_amount || 0);
-      const p = Number(c.payable_amount || 0);
-      totalBilled += b;
-      totalPayable += p;
-      const t = String(c.claim_type || '').toLowerCase() === 'daycare' ? 'daycare' : 'inpatient';
-      byType[t].billed += b;
-      byType[t].payable += p;
-      byType[t].count += 1;
-    }
-    const maxVal = Math.max(byType.inpatient.billed, byType.daycare.billed, 1);
-    const totalDeducted = Math.max(totalBilled - totalPayable, 0);
-    const payablePct = totalBilled > 0 ? (totalPayable / totalBilled) * 100 : 0;
-    return { totalBilled, totalPayable, totalDeducted, payablePct, groups: [byType.inpatient, byType.daycare], maxVal };
-  }, [claims]);
-
-  return (
-    <div className="card-surface p-4 flex flex-col justify-between">
-      <div className="flex items-center justify-between mb-3">
-        <span className="text-xs font-semibold" style={{ color: 'var(--text-primary)' }}>
-          Billed vs Payable
-        </span>
-        <span className="font-mono-num text-[11px]" style={{ color: 'var(--success-text)' }}>
-          {stats.payablePct.toFixed(1)}% payout ratio
-        </span>
-      </div>
-      <div className="space-y-3">
-        {stats.groups.map((g) => (
-          <div key={g.label} className="space-y-1">
-            <div className="flex items-center justify-between text-[11px]">
-              <span className="font-medium" style={{ color: 'var(--text-secondary)' }}>
-                {g.label}{' '}
-                <span style={{ color: 'var(--text-faint)' }}>({g.count})</span>
-              </span>
-              <span className="font-mono-num" style={{ color: 'var(--text-muted)' }}>
-                {fmtCompactInr(g.payable)} / {fmtCompactInr(g.billed)}
-              </span>
-            </div>
-            <div className="relative h-2.5 w-full overflow-hidden rounded-full" style={{ backgroundColor: 'var(--bg-elevated)' }}>
-              <div
-                className="h-full rounded-full transition-all duration-500"
-                style={{
-                  width: `${Math.min(100, (g.billed / stats.maxVal) * 100)}%`,
-                  backgroundColor: 'var(--danger-soft)',
-                  border: '1px solid var(--danger-border)',
-                }}
-              />
-              <div
-                className="absolute inset-y-0 left-0 rounded-full transition-all duration-500"
-                style={{
-                  width: `${Math.min(100, (g.payable / stats.maxVal) * 100)}%`,
-                  backgroundColor: g.label === 'Day-care' ? 'var(--accent)' : 'var(--success)',
-                }}
-              />
-            </div>
-          </div>
-        ))}
-      </div>
-      <div className="mt-3 flex items-center justify-between border-t pt-2.5 text-[11px]" style={{ borderColor: 'var(--border-subtle)' }}>
-        <span style={{ color: 'var(--text-muted)' }}>
-          Deducted:{' '}
-          <strong className="font-mono-num" style={{ color: 'var(--danger-text)' }}>
-            {fmtCompactInr(stats.totalDeducted)}
-          </strong>
-        </span>
-        <span style={{ color: 'var(--text-muted)' }}>
-          Payable:{' '}
-          <strong className="font-mono-num" style={{ color: 'var(--success-text)' }}>
-            {fmtCompactInr(stats.totalPayable)}
-          </strong>
-        </span>
-      </div>
-    </div>
-  );
-}
-
-/**
- * Pure CSS breakdown bar for queue composition (Network, Rule Version, Fraud Flagged).
- */
-export function PortfolioSignalsChart({ claims }) {
-  const data = useMemo(() => {
-    const total = Math.max(claims.length, 1);
-    let network = 0;
-    let nonNetwork = 0;
-    let unknownNet = 0;
-    let v1 = 0;
-    let v2 = 0;
-    let fraud = 0;
-    let failed = 0;
-    for (const c of claims) {
-      const eff = c.effective_network_hospital ?? c.network_hospital;
-      if (eff === true) network += 1;
-      else if (eff === false) nonNetwork += 1;
-      else unknownNet += 1;
-
-      if (String(c.rule_version || '').toLowerCase() === 'v2') v2 += 1;
-      else v1 += 1;
-
-      if (Array.isArray(c.fraud_flags) && c.fraud_flags.length > 0) fraud += 1;
-      if (c.status === 'failed') failed += 1;
-    }
-    return { total, rawTotal: claims.length, network, nonNetwork, unknownNet, v1, v2, fraud, failed };
-  }, [claims]);
-
-  return (
-    <div className="card-surface p-4 flex flex-col justify-between">
-      <div className="flex items-center justify-between mb-3">
-        <span className="text-xs font-semibold" style={{ color: 'var(--text-primary)' }}>
-          Portfolio Signals
-        </span>
-        <span className="font-mono-num text-[11px]" style={{ color: 'var(--text-muted)' }}>
-          v1: {data.v1} · v2: {data.v2}
-        </span>
-      </div>
-      <div className="space-y-3">
-        <div>
-          <div className="mb-1 flex justify-between text-[11px]">
-            <span style={{ color: 'var(--text-secondary)' }}>Network Split</span>
-            <span className="font-mono-num" style={{ color: 'var(--text-muted)' }}>
-              {data.network} / {data.nonNetwork} / {data.unknownNet}?
-            </span>
-          </div>
-          <div className="flex h-2.5 w-full overflow-hidden rounded-full gap-0.5" style={{ backgroundColor: 'var(--bg-elevated)' }}>
-            {data.network > 0 && (
-              <div
-                title={`Network: ${data.network}`}
-                style={{ width: `${(data.network / data.total) * 100}%`, backgroundColor: 'var(--success)' }}
-              />
-            )}
-            {data.nonNetwork > 0 && (
-              <div
-                title={`Non-Network: ${data.nonNetwork}`}
-                style={{ width: `${(data.nonNetwork / data.total) * 100}%`, backgroundColor: 'var(--danger)' }}
-              />
-            )}
-            {data.unknownNet > 0 && (
-              <div
-                title={`Unknown: ${data.unknownNet}`}
-                style={{ width: `${(data.unknownNet / data.total) * 100}%`, backgroundColor: 'var(--warning)' }}
-              />
-            )}
-          </div>
-        </div>
-        <div>
-          <div className="mb-1 flex justify-between text-[11px]">
-            <span style={{ color: 'var(--text-secondary)' }}>Rule Routing</span>
-            <span className="font-mono-num" style={{ color: 'var(--text-muted)' }}>
-              {data.rawTotal > 0 ? Math.round((data.v2 / data.total) * 100) : 0}% on v2
-            </span>
-          </div>
-          <div className="flex h-2.5 w-full overflow-hidden rounded-full gap-0.5" style={{ backgroundColor: 'var(--bg-elevated)' }}>
-            {data.v1 > 0 && (
-              <div
-                title={`v1: ${data.v1}`}
-                style={{ width: `${(data.v1 / data.total) * 100}%`, backgroundColor: 'var(--info)' }}
-              />
-            )}
-            {data.v2 > 0 && (
-              <div
-                title={`v2: ${data.v2}`}
-                style={{ width: `${(data.v2 / data.total) * 100}%`, backgroundColor: 'var(--accent)' }}
-              />
-            )}
-          </div>
-        </div>
-        <div className="flex items-center justify-between border-t pt-2.5 text-[11px]" style={{ borderColor: 'var(--border-subtle)' }}>
-          <span style={{ color: data.fraud > 0 ? 'var(--danger-text)' : 'var(--text-muted)' }}>
-            Fraud flagged: <strong className="font-mono-num">{data.fraud}</strong>
-          </span>
-          <span style={{ color: data.failed > 0 ? 'var(--warning-text)' : 'var(--text-muted)' }}>
-            Failed: <strong className="font-mono-num">{data.failed}</strong>
-          </span>
-        </div>
-      </div>
     </div>
   );
 }
@@ -315,31 +251,19 @@ export function PayableBreakdownBar({ billed, payable, deducted }) {
   const dedPct = Math.min(100 - payPct, (d / denom) * 100);
 
   return (
-    <div className="card-surface p-3.5">
+    <div className="panel p-4">
       <div className="mb-2 flex items-center justify-between text-xs">
         <span className="font-semibold" style={{ color: 'var(--text-primary)' }}>
           Payable Breakdown
         </span>
         <div className="flex items-center gap-3 font-mono-num text-[11px]">
-          <span style={{ color: 'var(--success-text)' }}>
-            ● Payable {b > 0 ? `${payPct.toFixed(1)}%` : '0%'}
-          </span>
-          <span style={{ color: 'var(--danger-text)' }}>
-            ● Deducted {b > 0 ? `${dedPct.toFixed(1)}%` : '0%'}
-          </span>
+          <span style={{ color: 'var(--success-text)' }}>Payable {b > 0 ? `${payPct.toFixed(1)}%` : '0%'}</span>
+          <span style={{ color: 'var(--danger-text)' }}>Deducted {b > 0 ? `${dedPct.toFixed(1)}%` : '0%'}</span>
         </div>
       </div>
-      <div className="flex h-3 w-full overflow-hidden rounded-full" style={{ backgroundColor: 'var(--bg-elevated)' }}>
-        <div
-          className="h-full transition-all duration-500"
-          style={{ width: `${payPct}%`, backgroundColor: 'var(--success)' }}
-          title={`Payable: ${payPct.toFixed(1)}%`}
-        />
-        <div
-          className="h-full transition-all duration-500"
-          style={{ width: `${dedPct}%`, backgroundColor: 'var(--danger)' }}
-          title={`Deducted: ${dedPct.toFixed(1)}%`}
-        />
+      <div className="flex h-2.5 w-full overflow-hidden rounded-full" style={{ backgroundColor: 'var(--bg-elevated)' }}>
+        <div style={{ width: `${payPct}%`, backgroundColor: 'var(--success)' }} />
+        <div style={{ width: `${dedPct}%`, backgroundColor: 'var(--danger)' }} />
       </div>
     </div>
   );
@@ -367,28 +291,24 @@ export function CategorySpendBars({ lineItems }) {
   if (categories.arr.length === 0) return null;
 
   return (
-    <div className="card-surface p-3.5">
-      <div className="mb-2.5 flex items-center justify-between">
+    <div className="panel p-4">
+      <div className="mb-3 flex items-center justify-between">
         <span className="text-xs font-semibold" style={{ color: 'var(--text-primary)' }}>
           Spend by Category
         </span>
         <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-          Payable (green) vs Deducted (red)
+          Payable vs Deducted
         </span>
       </div>
-      <div className="space-y-2">
+      <div className="space-y-2.5">
         {categories.arr.map((row) => (
-          <div key={row.cat} className="grid grid-cols-[110px_1fr_76px] items-center gap-2 text-[11px]">
+          <div key={row.cat} className="grid grid-cols-[110px_1fr_72px] items-center gap-2 text-[11px]">
             <span className="truncate font-medium capitalize" style={{ color: 'var(--text-secondary)' }}>
               {row.cat.replace(/_/g, ' ')}
             </span>
             <div className="flex h-2 w-full overflow-hidden rounded-full" style={{ backgroundColor: 'var(--bg-elevated)' }}>
-              <div
-                style={{ width: `${(row.payable / categories.maxBilled) * 100}%`, backgroundColor: 'var(--success)' }}
-              />
-              <div
-                style={{ width: `${(row.deducted / categories.maxBilled) * 100}%`, backgroundColor: 'var(--danger)' }}
-              />
+              <div style={{ width: `${(row.payable / categories.maxBilled) * 100}%`, backgroundColor: 'var(--success)' }} />
+              <div style={{ width: `${(row.deducted / categories.maxBilled) * 100}%`, backgroundColor: 'var(--danger)' }} />
             </div>
             <span className="font-mono-num text-right" style={{ color: 'var(--text-muted)' }}>
               {fmtCompactInr(row.billed)}
@@ -401,17 +321,14 @@ export function CategorySpendBars({ lineItems }) {
 }
 
 /**
- * Pure SVG trend chart for Eval Runs (Decision Acc, Exact Match %, Field F1).
+ * Pure SVG trend chart for Eval Runs.
  */
 export function EvalTrendChart({ runs }) {
-  const ordered = useMemo(() => {
-    return [...(runs || [])].reverse().slice(-12);
-  }, [runs]);
-
+  const ordered = useMemo(() => [...(runs || [])].reverse().slice(-12), [runs]);
   if (ordered.length === 0) return null;
 
   const w = 520;
-  const h = 160;
+  const h = 155;
   const padX = 36;
   const padY = 18;
   const plotW = w - padX * 2;
@@ -441,15 +358,15 @@ export function EvalTrendChart({ runs }) {
   const exactLine = makePath((r) => toPct(r.exact_match_pct, false));
 
   return (
-    <div className="card-surface p-4">
-      <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-        <span className="text-xs font-semibold" style={{ color: 'var(--text-primary)' }}>
-          Eval Quality Trend (last {ordered.length} runs)
+    <div className="panel p-5">
+      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+        <span className="text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>
+          Eval Quality Trend
         </span>
-        <div className="flex flex-wrap items-center gap-3 text-[11px]">
-          <span style={{ color: 'var(--accent-text)' }}>● Decision Acc</span>
-          <span style={{ color: 'var(--success-text)' }}>● Field F1</span>
-          <span style={{ color: 'var(--warning-text)' }}>● Exact Match %</span>
+        <div className="flex flex-wrap items-center gap-4 text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+          <span className="inline-flex items-center gap-1.5"><span className="h-2 w-2 rounded-full" style={{ backgroundColor: 'var(--accent)' }} />Decision Acc</span>
+          <span className="inline-flex items-center gap-1.5"><span className="h-2 w-2 rounded-full" style={{ backgroundColor: 'var(--success)' }} />Field F1</span>
+          <span className="inline-flex items-center gap-1.5"><span className="h-2 w-2 rounded-full" style={{ backgroundColor: 'var(--warning)' }} />Exact Match %</span>
         </div>
       </div>
       <div className="w-full overflow-x-auto">
@@ -458,39 +375,24 @@ export function EvalTrendChart({ runs }) {
             const y = padY + plotH - (tick / 100) * plotH;
             return (
               <g key={tick}>
-                <line
-                  x1={padX}
-                  x2={w - padX}
-                  y1={y}
-                  y2={y}
-                  stroke="var(--border-subtle)"
-                  strokeDasharray={tick === 0 ? undefined : '3 3'}
-                />
+                <line x1={padX} x2={w - padX} y1={y} y2={y} stroke="var(--border-subtle)" strokeDasharray={tick === 0 ? undefined : '3 3'} />
                 <text x={padX - 6} y={y + 3} textAnchor="end" fontSize="9" fill="var(--text-faint)">
                   {tick}%
                 </text>
               </g>
             );
           })}
-
-          {accLine.d && <path d={accLine.d} fill="none" stroke="var(--accent)" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />}
+          {accLine.d && <path d={accLine.d} fill="none" stroke="var(--accent)" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />}
           {f1Line.d && <path d={f1Line.d} fill="none" stroke="var(--success)" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />}
           {exactLine.d && <path d={exactLine.d} fill="none" stroke="var(--warning)" strokeWidth="2" strokeDasharray="4 3" strokeLinecap="round" strokeLinejoin="round" />}
-
           {accLine.pts.map((p, i) => (
-            <circle key={`a-${i}`} cx={p.x} cy={p.y} r="3" fill="var(--accent)">
-              <title>{`${p.label} Decision Acc: ${p.val.toFixed(1)}%`}</title>
-            </circle>
+            <circle key={`a-${i}`} cx={p.x} cy={p.y} r="3" fill="var(--accent)"><title>{`${p.label} Decision Acc: ${p.val.toFixed(1)}%`}</title></circle>
           ))}
           {f1Line.pts.map((p, i) => (
-            <circle key={`f-${i}`} cx={p.x} cy={p.y} r="2.8" fill="var(--success)">
-              <title>{`${p.label} Field F1: ${p.val.toFixed(1)}%`}</title>
-            </circle>
+            <circle key={`f-${i}`} cx={p.x} cy={p.y} r="2.8" fill="var(--success)"><title>{`${p.label} Field F1: ${p.val.toFixed(1)}%`}</title></circle>
           ))}
           {exactLine.pts.map((p, i) => (
-            <circle key={`e-${i}`} cx={p.x} cy={p.y} r="2.8" fill="var(--warning)">
-              <title>{`${p.label} Exact Match: ${p.val.toFixed(1)}%`}</title>
-            </circle>
+            <circle key={`e-${i}`} cx={p.x} cy={p.y} r="2.8" fill="var(--warning)"><title>{`${p.label} Exact Match: ${p.val.toFixed(1)}%`}</title></circle>
           ))}
         </svg>
       </div>
@@ -499,7 +401,7 @@ export function EvalTrendChart({ runs }) {
 }
 
 /**
- * Pure CSS horizontal stage latency bar chart for selected eval run.
+ * Pure CSS horizontal stage latency bars.
  */
 export function StageLatencyChart({ timings }) {
   const entries = useMemo(() => {
@@ -513,26 +415,16 @@ export function StageLatencyChart({ timings }) {
   const maxMs = Math.max(entries[0]?.ms || 0, 1);
 
   return (
-    <div className="mt-3 space-y-2 border-t pt-3" style={{ borderColor: 'var(--border-subtle)' }}>
+    <div className="mt-4 space-y-2.5 border-t pt-4" style={{ borderColor: 'var(--border-subtle)' }}>
       {entries.map((row) => {
         const label = row.ms >= 1000 ? `${(row.ms / 1000).toFixed(2)}s` : `${Math.round(row.ms)}ms`;
         return (
-          <div key={row.stage} className="grid grid-cols-[150px_1fr_64px] items-center gap-2 text-xs">
-            <span className="truncate font-medium" style={{ color: 'var(--text-secondary)' }}>
-              {row.stage}
-            </span>
-            <div className="h-2.5 w-full overflow-hidden rounded-full" style={{ backgroundColor: 'var(--bg-elevated)' }}>
-              <div
-                className="h-full rounded-full transition-all duration-500"
-                style={{
-                  width: `${Math.max(2, (row.ms / maxMs) * 100)}%`,
-                  background: 'linear-gradient(90deg, var(--accent), var(--info))',
-                }}
-              />
+          <div key={row.stage} className="grid grid-cols-[150px_1fr_64px] items-center gap-3 text-xs">
+            <span className="truncate font-medium" style={{ color: 'var(--text-secondary)' }}>{row.stage}</span>
+            <div className="h-2 w-full overflow-hidden rounded-full" style={{ backgroundColor: 'var(--bg-elevated)' }}>
+              <div className="h-full rounded-full" style={{ width: `${Math.max(2, (row.ms / maxMs) * 100)}%`, backgroundColor: 'var(--accent)' }} />
             </div>
-            <span className="font-mono-num text-right text-[11px]" style={{ color: 'var(--text-primary)' }}>
-              {label}
-            </span>
+            <span className="font-mono-num text-right text-[11px]" style={{ color: 'var(--text-primary)' }}>{label}</span>
           </div>
         );
       })}
