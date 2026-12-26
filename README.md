@@ -53,12 +53,13 @@ python -m http.server 9001 --directory evals/m7_pdfs
 
 Run shadow evals (`persist=false`) via `POST /api/evals/run` or the **Evals** tab in the Officer Workbench, then record the live metrics below:
 
-| Dataset | Rule Mode | Claims | Decision Acc | Field F1 | Payable MAE (INR) | Exact Match % | Claim Type Match |
-|---|---|---:|---:|---:|---:|---:|---:|
-| `gold_set_20` | Force `v1` (Before baseline) | 20 | _TBD_ | _TBD_ | _TBD_ | _TBD_ | N/A |
-| `gold_set_20` | Auto date-routed (`v1`+`v2`) | 20 | _TBD_ | _TBD_ | _TBD_ | _TBD_ | N/A |
-| `m7_eval_set` | Force `v1` (Before baseline) | 6 | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
-| `m7_eval_set` | Auto date-routed (`v1`+`v2`) | 6 | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
+| Dataset | Rule Mode | Claims | Decision Acc | Field F1 | Payable MAE (INR) | Exact Match % | Claim Type Match | Avg ₹/Claim |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `gold_set_20` | Force `v1` (Before baseline) | 20 | _TBD_ | _TBD_ | _TBD_ | _TBD_ | N/A | _TBD_ |
+| `gold_set_20` | Auto date-routed (`v1`+`v2`) | 20 | _TBD_ | _TBD_ | _TBD_ | _TBD_ | N/A | _TBD_ |
+| `m7_eval_set` | Force `v1` (Before baseline) | 6 | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
+| `m7_eval_set` | Auto date-routed (`v1`+`v2`) | 6 | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
+| **Cost & Latency per Step** | `avg_cost_inr` & `avg_stage_timings_ms` | — | — | — | — | — | — | Returned by `POST /api/evals/run` & `GET /api/evals/runs` (plus `p95_total_ms`) |
 
 #### Expected M7 Test Cases (`evals/expected/m7_eval_set.json`)
 

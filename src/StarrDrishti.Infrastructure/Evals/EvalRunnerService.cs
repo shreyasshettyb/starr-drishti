@@ -43,7 +43,11 @@ public sealed record EvalRunSummary(
     [property: JsonPropertyName("exact_match_pct")] decimal ExactMatchPct,
     [property: JsonPropertyName("decision_accuracy")] decimal DecisionAccuracy,
     [property: JsonPropertyName("created_at")] DateTimeOffset CreatedAt,
-    [property: JsonPropertyName("per_claim_results")] IReadOnlyList<EvalClaimComparison> PerClaimResults);
+    [property: JsonPropertyName("per_claim_results")] IReadOnlyList<EvalClaimComparison> PerClaimResults,
+    [property: JsonPropertyName("avg_cost_inr")] decimal AvgCostInr = 0m,
+    [property: JsonPropertyName("total_cost_inr")] decimal TotalCostInr = 0m,
+    [property: JsonPropertyName("avg_stage_timings_ms")] IReadOnlyDictionary<string, decimal>? AvgStageTimingsMs = null,
+    [property: JsonPropertyName("p95_total_ms")] decimal P95TotalMs = 0m);
 
 public sealed record EvalClaimComparison(
     [property: JsonPropertyName("claim_id")] string ClaimId,
@@ -60,7 +64,12 @@ public sealed record EvalClaimComparison(
     [property: JsonPropertyName("expected_claim_type")] string? ExpectedClaimType = null,
     [property: JsonPropertyName("actual_claim_type")] string? ActualClaimType = null,
     [property: JsonPropertyName("claim_type_match")] bool? ClaimTypeMatch = null,
-    [property: JsonPropertyName("rule_version")] string? RuleVersion = null);
+    [property: JsonPropertyName("rule_version")] string? RuleVersion = null,
+    [property: JsonPropertyName("llm_tokens_in")] int? LlmTokensIn = null,
+    [property: JsonPropertyName("llm_tokens_out")] int? LlmTokensOut = null,
+    [property: JsonPropertyName("cost_inr")] decimal? CostInr = null,
+    [property: JsonPropertyName("stage_timings_ms")] Dictionary<string, decimal>? StageTimingsMs = null,
+    [property: JsonPropertyName("total_latency_ms")] decimal? TotalLatencyMs = null);
 
 public sealed class ReAdjudicateConflictException(string message) : Exception(message);
 
@@ -225,6 +234,10 @@ public sealed class EvalRunnerService
             if (exactMatch) exactMatches++;
             totalAbsError += absError;
 
+            var claimCostInr = found
+                ? ComputeCostInr(actual!.LlmTokensIn, actual.LlmTokensOut)
+                : (decimal?)null;
+
             comparisons.Add(new EvalClaimComparison(
                 ClaimId: entryClaimId,
                 Found: found,
@@ -240,8 +253,15 @@ public sealed class EvalRunnerService
                 ExpectedClaimType: gold.ExpectedClaimType,
                 ActualClaimType: actualClaimType,
                 ClaimTypeMatch: claimTypeMatch,
-                RuleVersion: actualRuleVersion));
+                RuleVersion: actualRuleVersion,
+                LlmTokensIn: found ? actual!.LlmTokensIn : null,
+                LlmTokensOut: found ? actual!.LlmTokensOut : null,
+                CostInr: claimCostInr,
+                StageTimingsMs: found ? actual!.StageTimingsMs : null,
+                TotalLatencyMs: found ? actual!.TotalLatencyMs : null));
         }
+
+        var (avgCostInr, totalCostInr, avgStageTimingsMs, p95TotalMs) = AggregateCostAndLatency(comparisons);
 
         var count = comparisons.Count;
         var decisionAccuracy = count > 0 ? Math.Round((decimal)decisionMatches / count, 4) : 0m;
@@ -303,7 +323,11 @@ public sealed class EvalRunnerService
             ExactMatchPct: exactMatchPct,
             DecisionAccuracy: decisionAccuracy,
             CreatedAt: createdAt,
-            PerClaimResults: comparisons);
+            PerClaimResults: comparisons,
+            AvgCostInr: avgCostInr,
+            TotalCostInr: totalCostInr,
+            AvgStageTimingsMs: avgStageTimingsMs,
+            P95TotalMs: p95TotalMs);
     }
 
     public async Task<IReadOnlyList<EvalRunSummary>> ListRunsAsync(int limit = 20, CancellationToken ct = default)
@@ -324,6 +348,7 @@ public sealed class EvalRunnerService
         {
             var perClaimJson = reader.IsDBNull(12) ? "[]" : reader.GetString(12);
             var perClaim = JsonSerializer.Deserialize<List<EvalClaimComparison>>(perClaimJson, JsonOptions) ?? [];
+            var (avgCostInr, totalCostInr, avgStageTimingsMs, p95TotalMs) = AggregateCostAndLatency(perClaim);
 
             results.Add(new EvalRunSummary(
                 Id: reader.GetGuid(0),
@@ -338,7 +363,11 @@ public sealed class EvalRunnerService
                 ExactMatchPct: reader.IsDBNull(9) ? 0m : reader.GetDecimal(9),
                 DecisionAccuracy: reader.IsDBNull(10) ? 0m : reader.GetDecimal(10),
                 CreatedAt: reader.GetFieldValue<DateTimeOffset>(11),
-                PerClaimResults: perClaim));
+                PerClaimResults: perClaim,
+                AvgCostInr: avgCostInr,
+                TotalCostInr: totalCostInr,
+                AvgStageTimingsMs: avgStageTimingsMs,
+                P95TotalMs: p95TotalMs));
         }
 
         return results;
@@ -957,7 +986,10 @@ public sealed class EvalRunnerService
         await using var cmd = _dataSource.CreateCommand("""
             SELECT id, external_claim_id, decision, payable_amount, billed_amount,
                    extracted_fields::text, policy_snapshot::text, network_hospital, claim_type,
-                   fraud_evidence::text, rule_version
+                   fraud_evidence::text, rule_version,
+                   COALESCE(llm_tokens_in, 0), COALESCE(llm_tokens_out, 0),
+                   stage_timings_ms::text,
+                   CASE WHEN completed_at IS NOT NULL THEN EXTRACT(EPOCH FROM (completed_at - created_at)) * 1000.0 ELSE NULL END
             FROM claims
             WHERE external_claim_id = ANY($1)
             """);
@@ -977,6 +1009,11 @@ public sealed class EvalRunnerService
             var claimType = reader.IsDBNull(8) ? "inpatient" : reader.GetString(8);
             var fraudEvidenceJson = reader.IsDBNull(9) ? null : reader.GetString(9);
             var ruleVersion = reader.IsDBNull(10) ? null : reader.GetString(10);
+            var tokensIn = reader.IsDBNull(11) ? 0 : reader.GetInt32(11);
+            var tokensOut = reader.IsDBNull(12) ? 0 : reader.GetInt32(12);
+            var stageTimingsJson = reader.IsDBNull(13) ? null : reader.GetString(13);
+            var totalLatencyMs = reader.IsDBNull(14) ? (decimal?)null : Math.Round((decimal)reader.GetDouble(14), 1);
+            var stageTimings = ParseStageTimings(stageTimingsJson);
 
             string? patientName = null, admissionDate = null, dischargeDate = null, diagnosis = null;
             using (var doc = JsonDocument.Parse(extractedJson))
@@ -1008,7 +1045,9 @@ public sealed class EvalRunnerService
                 claimType = evalOutcome.Value.Adjudication.ClaimType;
             }
 
-            map[externalId] = new ActualClaimRow(decision, payable, billed, patientName, admissionDate, dischargeDate, diagnosis, claimType, ruleVersion);
+            map[externalId] = new ActualClaimRow(
+                decision, payable, billed, patientName, admissionDate, dischargeDate, diagnosis, claimType, ruleVersion,
+                tokensIn, tokensOut, stageTimings, totalLatencyMs);
         }
 
         return map;
@@ -1113,6 +1152,80 @@ public sealed class EvalRunnerService
             $"Could not locate evals/expected directory from '{AppContext.BaseDirectory}' or '{Directory.GetCurrentDirectory()}'.");
     }
 
+    private decimal ComputeCostInr(int tokensIn, int tokensOut)
+    {
+        var inRate = decimal.TryParse(_config["LLM_INPUT_COST_PER_1M_USD"], out var ir) && ir >= 0m ? ir : 0.10m;
+        var outRate = decimal.TryParse(_config["LLM_OUTPUT_COST_PER_1M_USD"], out var or) && or >= 0m ? or : 0.40m;
+        var usdToInr = decimal.TryParse(_config["USD_TO_INR_RATE"], out var fx) && fx > 0m ? fx : 92.86m;
+        var costUsd = (tokensIn / 1_000_000m) * inRate + (tokensOut / 1_000_000m) * outRate;
+        return Math.Round(costUsd * usdToInr, 4);
+    }
+
+    private static Dictionary<string, decimal>? ParseStageTimings(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json))
+            return null;
+
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+                return null;
+
+            var dict = new Dictionary<string, decimal>(StringComparer.OrdinalIgnoreCase);
+            foreach (var prop in doc.RootElement.EnumerateObject())
+            {
+                if (prop.Value.ValueKind == JsonValueKind.Number && prop.Value.TryGetDecimal(out var val))
+                    dict[prop.Name] = Math.Round(val, 1);
+            }
+            return dict.Count > 0 ? dict : null;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    private static (decimal AvgCostInr, decimal TotalCostInr, Dictionary<string, decimal> AvgStageTimingsMs, decimal P95TotalMs)
+        AggregateCostAndLatency(IReadOnlyList<EvalClaimComparison> comparisons)
+    {
+        var found = comparisons.Where(c => c.Found).ToList();
+        var costs = found.Where(c => c.CostInr.HasValue).Select(c => c.CostInr!.Value).ToList();
+        var totalCost = Math.Round(costs.Sum(), 4);
+        var avgCost = costs.Count > 0 ? Math.Round(totalCost / costs.Count, 4) : 0m;
+
+        var stageSums = new Dictionary<string, (decimal Sum, int Count)>(StringComparer.OrdinalIgnoreCase);
+        foreach (var c in found)
+        {
+            if (c.StageTimingsMs is null) continue;
+            foreach (var (stage, ms) in c.StageTimingsMs)
+            {
+                var cur = stageSums.TryGetValue(stage, out var s) ? s : (Sum: 0m, Count: 0);
+                stageSums[stage] = (cur.Sum + ms, cur.Count + 1);
+            }
+        }
+
+        var avgStages = stageSums.ToDictionary(
+            kv => kv.Key,
+            kv => Math.Round(kv.Value.Sum / kv.Value.Count, 1),
+            StringComparer.OrdinalIgnoreCase);
+
+        var totals = found
+            .Where(c => c.TotalLatencyMs.HasValue)
+            .Select(c => c.TotalLatencyMs!.Value)
+            .OrderBy(v => v)
+            .ToList();
+
+        decimal p95Total = 0m;
+        if (totals.Count > 0)
+        {
+            var idx = (int)Math.Ceiling(totals.Count * 0.95) - 1;
+            p95Total = Math.Round(totals[Math.Clamp(idx, 0, totals.Count - 1)], 1);
+        }
+
+        return (avgCost, totalCost, avgStages, p95Total);
+    }
+
     private sealed record ActualClaimRow(
         string? Decision,
         decimal? PayableAmount,
@@ -1122,5 +1235,9 @@ public sealed class EvalRunnerService
         string? DischargeDate,
         string? Diagnosis,
         string? ClaimType = null,
-        string? RuleVersion = null);
+        string? RuleVersion = null,
+        int LlmTokensIn = 0,
+        int LlmTokensOut = 0,
+        Dictionary<string, decimal>? StageTimingsMs = null,
+        decimal? TotalLatencyMs = null);
 }

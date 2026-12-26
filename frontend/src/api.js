@@ -138,6 +138,12 @@ export async function listEvalRuns(limit = 20) {
   return res.json();
 }
 
+export async function getTurnaroundMetrics() {
+  const res = await apiFetch('/api/metrics/turnaround');
+  if (!res.ok) throw new Error('Failed to load turnaround metrics.');
+  return res.json();
+}
+
 export async function readjudicateClaim(id, { ruleVersion, forceOverride, force } = {}) {
   const params = new URLSearchParams();
   if (ruleVersion) params.set('ruleVersion', ruleVersion);

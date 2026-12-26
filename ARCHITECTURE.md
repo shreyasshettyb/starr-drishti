@@ -70,3 +70,36 @@ Deploying policy rule changes into a live claims engine carries three primary ri
 5. **Production Nginx 2-Replica Rolling API Swaps**:
    - In production behind Nginx/load balancer, run two `RUN_MODE=api` replicas (`api-1`, `api-2`) and separate `RUN_MODE=worker` replicas.
    - Roll updates one API replica at a time: drain from upstream → restart with new image → wait for `/api/health` `200 OK` → re-enable traffic → repeat for `api-2` → rolling restart `worker` (each drains in-flight work up to 40s before exiting).
+
+---
+
+## 4. 5-Officer Pilot Rollout Plan
+
+1. **Week 1 — Shadow Mode**: Mirror 100% of live intake for 5 participating officers into StarrDrishti (`persist=false` on SOAP outbox). Measure Field F1, Payable MAE, and latency alongside human baseline without affecting payouts.
+2. **Week 2 — Assisted Review (5 Officers)**: Enable the Officer Workbench for the 5 pilot officers with full line-item citations, Hindi/English OCR text toggles, and mandatory override reasons. Officers remain final decision makers on every claim.
+3. **Week 3 — Live STP & Expansion Criteria**: Enable straight-through processing (STP) for low-risk `approve` claims (no fraud flags, verified network status, high extraction confidence). Expand to 25+ officers only when all Pilot Success Metrics below pass for 5 consecutive business days.
+
+---
+
+## 5. Pilot Success Metrics
+
+| Metric | Target | Measurement Source |
+|---|---|---|
+| Turnaround Time (TAT) Reduction | ≥ 60% vs. manual baseline | `GET /api/metrics/turnaround` (`avg_ai_processing_ms`, `avg_end_to_end_ms`) |
+| Extraction Field F1 | ≥ 0.95 | `eval_runs.field_f1` |
+| Payable Amount MAE | ≤ ₹500 (≤ ₹100 on clean bills) | `eval_runs.payable_mae` |
+| Fraud Signal Recall | ≥ 95% on synthetic + historical probes | `fraud_flags` vs. audited claims |
+| Officer Override Rate | < 10% | `GET /api/metrics/turnaround` (`override_rate_pct`) |
+| AI Cost per Claim | ≤ ₹1.50 / claim | `avg_cost_inr_per_claim` (token usage × configured FX) |
+
+---
+
+## 6. Risk Register
+
+| Risk | Likelihood / Impact | Concrete Mitigation |
+|---|---|---|
+| OCR / Hindi handwriting errors | Medium / High | Return both `raw_script_text` and `english_text` per page, surface confidence scores and collapsible OCR toggle, route low-confidence or mismatch claims to `query`. |
+| LLM hallucination on adjudication math | Low / Critical | LLM performs perception only; all arithmetic runs inside dependency-free C# `DeterministicAdjudicationEngine` using exact `decimal` math with verbatim policy clause traces. |
+| Legacy SOAP 1.1 timeouts or flakiness | High / Medium | Async transactional outbox (`soap_sync_records`) with idempotency keys (`{claim_id}:v{n}`), exponential backoff retries, circuit breaker, and on-demand `GetClaimStatus` reconciliation. |
+| Officer rubber-stamping AI decisions | Medium / High | Mandatory override reason on changes, visible fraud evidence panel, clickable `[doc · p.N]` citations on every extracted field and line item, and supervisor audit sampling of `audit_events`. |
+| DPDP / IRDAI data residency compliance | Medium / Critical | On-prem/India-region PostgreSQL and file storage, PII vault tokenization, and `IDocumentIntelligenceProvider` DI seam to swap Gemini for an in-country VLM before real PHI ingestion. |

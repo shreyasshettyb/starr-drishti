@@ -186,11 +186,18 @@ public sealed class DeterministicAdjudicationEngine
 
             var rejectedItems = workingItems.Select(w =>
             {
+                var (policyClause, policyRuleSummary) = w.IsDuplicate
+                    ? ("Clause 7.4", "Duplicate line item within same bill excluded")
+                    : waitingRejectionClause == "3.1"
+                        ? ("Clause 3.1", $"Initial waiting period of {rules.WaitingPeriods.InitialIllnessDays} days not completed")
+                        : ($"Clause {waitingRejectionClause}", $"Specific condition waiting period of {rules.WaitingPeriods.SpecificConditionsMonths} months not completed");
                 var trace = new Dictionary<string, object?>
                 {
                     ["billed"] = w.Billed,
                     ["is_duplicate_within_claim"] = w.IsDuplicate,
                     ["waiting_period_rejection"] = waitingRejectionClause,
+                    ["policy_clause"] = policyClause,
+                    ["policy_rule_summary"] = policyRuleSummary,
                     ["payable"] = 0m
                 };
                 return new AdjudicationLineItemResult(
@@ -467,16 +474,20 @@ public sealed class DeterministicAdjudicationEngine
         var finalDeducted = Math.Max(0m, totalBilled - finalPayable);
 
         // Build per-line-item results with rule_trace_json
+        var isDaycareWaiver = isM7Ruleset && string.Equals(resolvedClaimType, "daycare", StringComparison.OrdinalIgnoreCase);
         var lineResults = workingItems.Select(w =>
         {
             var linePayable = w.IsDuplicate ? 0m : Round(Math.Max(0m, w.Payable));
             var lineDeducted = Math.Max(0m, w.Billed - linePayable);
+            var (policyClause, policyRuleSummary) = ResolvePolicyCitation(w.RuleCode, plan, isDaycareWaiver, nonNetworkCoPayPercent > 0m);
             var trace = new Dictionary<string, object?>
             {
                 ["billed"] = w.Billed,
                 ["category"] = w.Category,
                 ["is_duplicate_within_claim"] = w.IsDuplicate,
                 ["steps"] = w.Steps,
+                ["policy_clause"] = policyClause,
+                ["policy_rule_summary"] = policyRuleSummary,
                 ["payable"] = linePayable,
                 ["deducted"] = lineDeducted
             };
@@ -640,6 +651,26 @@ public sealed class DeterministicAdjudicationEngine
 
         return 1;
     }
+
+    private static (string Clause, string Summary) ResolvePolicyCitation(
+        string? ruleCode,
+        PlanConfig plan,
+        bool isDaycareWaiver,
+        bool hasNonNetworkCopay) => ruleCode switch
+    {
+        "NON_PAYABLE_5_1" => ($"Clause {plan.Clauses.NonPayables}", "Non-payable consumables excluded"),
+        "ROOM_CAP_4_1" => ($"Clause {plan.Clauses.RoomCap}", "Room/ICU rent capped per day as per plan"),
+        "PROPORTIONATE_4_2" => ($"Clause {plan.Clauses.Proportionate}", "Room rent capped at 1% SI/day with proportionate deduction"),
+        "CATARACT_CAP_4_3" => ($"Clause {plan.Clauses.Cataract}", "Cataract sub-limit"),
+        "NON_NETWORK_COPAY" => ("M7 Clause 4.5", "Non-network 15% co-pay, 30% total cap"),
+        "CO_PAY_6_1" => hasNonNetworkCopay
+            ? ("M7 Clause 4.5", "Non-network 15% co-pay, 30% total cap")
+            : ($"Clause {plan.Clauses.CoPay}", "Co-pay applied as per policy"),
+        "DUPLICATE_WITHIN_CLAIM" => ($"Clause {plan.Clauses.FraudQuery}", "Duplicate line item within same bill excluded"),
+        _ => isDaycareWaiver
+            ? ("M7 Clause 2.5", "Day-care 24h waiver")
+            : ("Clause 2.1", "Payable as per policy")
+    };
 
     private static string NormalizeCategory(string? category)
     {

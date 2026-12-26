@@ -432,6 +432,101 @@ app.MapGet("/api/evals/runs", async (
 })
 .RequireAuthorization("OfficerOrAdmin");
 
+app.MapGet("/api/metrics/turnaround", async (
+    NpgsqlDataSource ds,
+    IConfiguration config,
+    CancellationToken ct) =>
+{
+    var inCostPer1MUsd = decimal.TryParse(config["LLM_INPUT_COST_PER_1M_USD"], out var ic) && ic >= 0m ? ic : 0.10m;
+    var outCostPer1MUsd = decimal.TryParse(config["LLM_OUTPUT_COST_PER_1M_USD"], out var oc) && oc >= 0m ? oc : 0.40m;
+    var usdToInrRate = decimal.TryParse(config["USD_TO_INR_RATE"], out var fx) && fx > 0m ? fx : 92.86m;
+
+    await using var conn = await ds.OpenConnectionAsync(ct);
+
+    long totalClaims = 0, readyClaims = 0, reviewedClaims = 0, needsActionCount = 0;
+    decimal avgAiMs = 0m, p95AiMs = 0m, avgReviewMs = 0m, avgEndToEndMs = 0m;
+    decimal stpRatePct = 0m, overrideRatePct = 0m, avgCostInr = 0m;
+
+    await using (var cmd = new NpgsqlCommand("""
+        SELECT
+            COUNT(*)::bigint AS total_claims,
+            COUNT(*) FILTER (WHERE status = 'ready')::bigint AS ready_claims,
+            COUNT(*) FILTER (WHERE reviewed_at IS NOT NULL)::bigint AS reviewed_claims,
+            COUNT(*) FILTER (
+                WHERE status = 'failed'
+                   OR decision = 'query'
+                   OR COALESCE(array_length(fraud_flags, 1), 0) > 0
+                   OR (network_hospital IS NULL AND status = 'ready')
+            )::bigint AS needs_action_count,
+            COALESCE(AVG(EXTRACT(EPOCH FROM (completed_at - created_at)) * 1000.0) FILTER (WHERE completed_at IS NOT NULL), 0) AS avg_ai_ms,
+            COALESCE(percentile_cont(0.95) WITHIN GROUP (ORDER BY EXTRACT(EPOCH FROM (completed_at - created_at)) * 1000.0) FILTER (WHERE completed_at IS NOT NULL), 0) AS p95_ai_ms,
+            COALESCE(AVG(EXTRACT(EPOCH FROM (reviewed_at - completed_at)) * 1000.0) FILTER (WHERE reviewed_at IS NOT NULL AND completed_at IS NOT NULL), 0) AS avg_review_ms,
+            COALESCE(AVG(EXTRACT(EPOCH FROM (reviewed_at - created_at)) * 1000.0) FILTER (WHERE reviewed_at IS NOT NULL), 0) AS avg_e2e_ms,
+            COALESCE(100.0 * COUNT(*) FILTER (WHERE status = 'ready' AND decision = 'approve' AND override_reason IS NULL) / NULLIF(COUNT(*) FILTER (WHERE status = 'ready'), 0), 0) AS stp_rate_pct,
+            COALESCE(100.0 * COUNT(*) FILTER (WHERE status = 'ready' AND override_reason IS NOT NULL) / NULLIF(COUNT(*) FILTER (WHERE status = 'ready'), 0), 0) AS override_rate_pct,
+            COALESCE(AVG(COALESCE(llm_tokens_in, 0)) FILTER (WHERE status = 'ready'), 0) AS avg_tokens_in,
+            COALESCE(AVG(COALESCE(llm_tokens_out, 0)) FILTER (WHERE status = 'ready'), 0) AS avg_tokens_out
+        FROM claims;
+        """, conn))
+    {
+        await using var r = await cmd.ExecuteReaderAsync(ct);
+        if (await r.ReadAsync(ct))
+        {
+            totalClaims = r.GetInt64(0);
+            readyClaims = r.GetInt64(1);
+            reviewedClaims = r.GetInt64(2);
+            needsActionCount = r.GetInt64(3);
+            avgAiMs = Math.Round((decimal)r.GetDouble(4), 1);
+            p95AiMs = Math.Round((decimal)r.GetDouble(5), 1);
+            avgReviewMs = Math.Round((decimal)r.GetDouble(6), 1);
+            avgEndToEndMs = Math.Round((decimal)r.GetDouble(7), 1);
+            stpRatePct = Math.Round(r.GetDecimal(8), 2);
+            overrideRatePct = Math.Round(r.GetDecimal(9), 2);
+            var avgTokensIn = r.GetDecimal(10);
+            var avgTokensOut = r.GetDecimal(11);
+            var costUsd = (avgTokensIn / 1_000_000m) * inCostPer1MUsd + (avgTokensOut / 1_000_000m) * outCostPer1MUsd;
+            avgCostInr = Math.Round(costUsd * usdToInrRate, 4);
+        }
+    }
+
+    var avgStageTimings = new Dictionary<string, decimal>(StringComparer.OrdinalIgnoreCase);
+    await using (var cmd = new NpgsqlCommand("""
+        SELECT kv.key, AVG((kv.value)::numeric)
+        FROM claims c,
+             LATERAL jsonb_each_text(c.stage_timings_ms) AS kv(key, value)
+        WHERE c.stage_timings_ms IS NOT NULL
+          AND jsonb_typeof(c.stage_timings_ms) = 'object'
+          AND kv.value ~ '^-?[0-9]+(\.[0-9]+)?$'
+        GROUP BY kv.key
+        ORDER BY kv.key;
+        """, conn))
+    {
+        await using var r = await cmd.ExecuteReaderAsync(ct);
+        while (await r.ReadAsync(ct))
+        {
+            avgStageTimings[r.GetString(0)] = Math.Round(r.GetDecimal(1), 1);
+        }
+    }
+
+    return Results.Ok(new
+    {
+        total_claims = totalClaims,
+        ready_claims = readyClaims,
+        reviewed_claims = reviewedClaims,
+        needs_action_count = needsActionCount,
+        avg_ai_processing_ms = avgAiMs,
+        p95_ai_processing_ms = p95AiMs,
+        avg_officer_review_ms = avgReviewMs,
+        avg_end_to_end_ms = avgEndToEndMs,
+        stp_rate_pct = stpRatePct,
+        override_rate_pct = overrideRatePct,
+        avg_stage_timings_ms = avgStageTimings,
+        avg_cost_inr_per_claim = avgCostInr,
+        usd_to_inr_rate = usdToInrRate
+    });
+})
+.RequireAuthorization("OfficerOrAdmin");
+
 // Zone 2 (JWT-Protected): Officer Workbench Claim APIs
 app.MapGet("/api/claims", async (
     string? status,
@@ -633,8 +728,9 @@ app.MapGet("/api/claims/{id:guid}", async (
     }
 
     var pages = new List<object>();
+    var pageMetaList = new List<(Guid DocumentId, string DocumentFilename, int PageNumber, string PageType)>();
     await using (var cmd = new NpgsqlCommand("""
-        SELECT p.id, p.document_id, p.page_number, p.page_type, p.detected_language, p.is_handwritten, p.confidence, p.raw_script_text, p.english_text
+        SELECT p.id, p.document_id, d.original_filename, p.page_number, p.page_type, p.detected_language, p.is_handwritten, p.confidence, p.raw_script_text, p.english_text
         FROM claim_pages p
         INNER JOIN claim_documents d ON d.id = p.document_id AND d.claim_id = p.claim_id
         WHERE p.claim_id = @id AND d.submission_version = @currentSubmissionVersion
@@ -646,20 +742,70 @@ app.MapGet("/api/claims/{id:guid}", async (
         await using var r = await cmd.ExecuteReaderAsync(ct);
         while (await r.ReadAsync(ct))
         {
+            var docId = r.GetGuid(1);
+            var docFilename = r.GetString(2);
+            var pageNum = r.GetInt32(3);
+            var pageType = r.GetString(4);
+            pageMetaList.Add((docId, docFilename, pageNum, pageType));
             pages.Add(new
             {
                 id = r.GetGuid(0),
-                document_id = r.GetGuid(1),
-                page_number = r.GetInt32(2),
-                page_type = r.GetString(3),
-                detected_language = r.GetString(4),
-                is_handwritten = r.GetBoolean(5),
-                confidence = r.IsDBNull(6) ? (decimal?)null : r.GetDecimal(6),
-                raw_script_text = r.IsDBNull(7) ? null : r.GetString(7),
-                english_text = r.IsDBNull(8) ? null : r.GetString(8)
+                document_id = docId,
+                document_filename = docFilename,
+                page_number = pageNum,
+                page_type = pageType,
+                detected_language = r.GetString(5),
+                is_handwritten = r.GetBoolean(6),
+                confidence = r.IsDBNull(7) ? (decimal?)null : r.GetDecimal(7),
+                raw_script_text = r.IsDBNull(8) ? null : r.GetString(8),
+                english_text = r.IsDBNull(9) ? null : r.GetString(9)
             });
         }
     }
+
+    object? PickPage(params string[] preferredTypes)
+    {
+        foreach (var pt in preferredTypes)
+        {
+            var match = pageMetaList.FirstOrDefault(p => p.PageType.Contains(pt, StringComparison.OrdinalIgnoreCase));
+            if (match.DocumentId != Guid.Empty)
+            {
+                return new
+                {
+                    document_id = match.DocumentId,
+                    document_filename = match.DocumentFilename,
+                    page_number = match.PageNumber,
+                    page_type = match.PageType
+                };
+            }
+        }
+        if (pageMetaList.Count > 0)
+        {
+            var first = pageMetaList[0];
+            return new
+            {
+                document_id = first.DocumentId,
+                document_filename = first.DocumentFilename,
+                page_number = first.PageNumber,
+                page_type = first.PageType
+            };
+        }
+        return null;
+    }
+
+    var fieldCitations = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
+    {
+        ["patient_name"] = PickPage("id", "discharge", "bill"),
+        ["patient_age"] = PickPage("id", "discharge", "bill"),
+        ["admission_date"] = PickPage("discharge", "bill"),
+        ["discharge_date"] = PickPage("discharge", "bill"),
+        ["primary_diagnosis"] = PickPage("discharge", "bill"),
+        ["hospital_name"] = PickPage("discharge", "bill"),
+        ["length_of_stay_days"] = PickPage("discharge", "bill"),
+        ["total_billed"] = PickPage("bill", "discharge"),
+        ["printed_bill_total"] = PickPage("bill", "discharge"),
+        ["room_category"] = PickPage("bill", "discharge")
+    };
 
     var lineItems = new List<object>();
     await using (var cmd = new NpgsqlCommand("""
@@ -825,6 +971,7 @@ app.MapGet("/api/claims/{id:guid}", async (
         claim,
         documents,
         pages,
+        field_citations = fieldCitations,
         line_items = lineItems,
         fraud_flags = ((dynamic)claim).fraud_flags,
         audit_events = auditEvents,

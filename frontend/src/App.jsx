@@ -5,6 +5,7 @@ import {
   getClaimDetail,
   getStoredUser,
   getToken,
+  getTurnaroundMetrics,
   listClaims,
   listEvalRuns,
   login,
@@ -46,6 +47,18 @@ function decisionTone(d) {
 function fmtMoney(v) {
   if (v === null || v === undefined) return '—';
   return new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR', maximumFractionDigits: 2 }).format(v);
+}
+
+function fmtInrCost(v) {
+  if (v === null || v === undefined || Number.isNaN(Number(v))) return '—';
+  return `₹${Number(v).toFixed(4)}`;
+}
+
+function fmtMs(ms) {
+  if (ms === null || ms === undefined || Number.isNaN(Number(ms))) return '—';
+  const n = Number(ms);
+  if (n >= 1000) return `${(n / 1000).toFixed(1)}s`;
+  return `${Math.round(n)}ms`;
 }
 
 function LoginScreen({ onLoggedIn }) {
@@ -353,12 +366,13 @@ function EvalsView() {
               <th className="px-4 py-2.5 text-right">Payable MAE</th>
               <th className="px-4 py-2.5 text-right">Exact %</th>
               <th className="px-4 py-2.5 text-right">Decision Acc</th>
+              <th className="px-4 py-2.5 text-right">Avg ₹/Claim</th>
               <th className="px-4 py-2.5">Created</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-100">
             {runs.length === 0 ? (
-              <tr><td colSpan={8} className="px-4 py-8 text-center text-slate-400">No eval runs yet.</td></tr>
+              <tr><td colSpan={9} className="px-4 py-8 text-center text-slate-400">No eval runs yet.</td></tr>
             ) : (
               runs.map((r) => (
                 <tr
@@ -373,6 +387,7 @@ function EvalsView() {
                   <td className="px-4 py-2.5 text-right">{fmtMoney(r.payable_mae)}</td>
                   <td className="px-4 py-2.5 text-right">{r.exact_match_pct != null ? `${r.exact_match_pct}%` : '—'}</td>
                   <td className="px-4 py-2.5 text-right">{r.decision_accuracy ?? '—'}</td>
+                  <td className="px-4 py-2.5 text-right">{fmtInrCost(r.avg_cost_inr)}</td>
                   <td className="px-4 py-2.5 text-xs text-slate-500">{r.created_at ? new Date(r.created_at).toLocaleString() : '—'}</td>
                 </tr>
               ))
@@ -380,6 +395,40 @@ function EvalsView() {
           </tbody>
         </table>
       </div>
+
+      {selectedRun && (
+        <div className="rounded-xl border border-slate-200 bg-white p-4">
+          <div className="mb-2 text-xs font-semibold text-slate-700">Cost & Latency per Step — {selectedRun.rule_version}</div>
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+            <div className="rounded-lg border border-slate-100 bg-slate-50 p-2.5">
+              <div className="text-[11px] text-slate-500">Avg ₹/Claim</div>
+              <div className="mt-0.5 text-sm font-semibold text-slate-900">{fmtInrCost(selectedRun.avg_cost_inr)}</div>
+            </div>
+            <div className="rounded-lg border border-slate-100 bg-slate-50 p-2.5">
+              <div className="text-[11px] text-slate-500">Total Run Cost</div>
+              <div className="mt-0.5 text-sm font-semibold text-slate-900">{fmtInrCost(selectedRun.total_cost_inr)}</div>
+            </div>
+            <div className="rounded-lg border border-slate-100 bg-slate-50 p-2.5">
+              <div className="text-[11px] text-slate-500">P95 Total Latency</div>
+              <div className="mt-0.5 text-sm font-semibold text-slate-900">{fmtMs(selectedRun.p95_total_ms)}</div>
+            </div>
+            <div className="rounded-lg border border-slate-100 bg-slate-50 p-2.5">
+              <div className="text-[11px] text-slate-500">Evaluated Claims</div>
+              <div className="mt-0.5 text-sm font-semibold text-slate-900">{selectedRun.claim_count ?? 0}</div>
+            </div>
+          </div>
+          {selectedRun.avg_stage_timings_ms && Object.keys(selectedRun.avg_stage_timings_ms).length > 0 && (
+            <div className="mt-3 flex flex-wrap gap-2">
+              {Object.entries(selectedRun.avg_stage_timings_ms).map(([stage, ms]) => (
+                <div key={stage} className="rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs">
+                  <span className="text-slate-500">{stage}:</span>{' '}
+                  <span className="font-medium text-slate-800">{fmtMs(ms)}</span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
 
       {selectedRun && (
         <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white">
@@ -440,6 +489,7 @@ function ClaimDetailView({ claimId, onBack }) {
   const [docBlob, setDocBlob] = useState(null);
   const [expandedRule, setExpandedRule] = useState(null);
   const [activeTab, setActiveTab] = useState('line_items');
+  const [showPageOcr, setShowPageOcr] = useState(false);
 
   const [decision, setDecision] = useState('approve');
   const [payable, setPayable] = useState('0');
@@ -589,8 +639,28 @@ function ClaimDetailView({ claimId, onBack }) {
     );
   }
 
-  const { claim, documents, pages = [], line_items, fraud_flags, audit_events, adjudications = [], soap_sync_record } = data;
+  const { claim, documents, pages = [], field_citations = {}, line_items, fraud_flags, audit_events, adjudications = [], soap_sync_record } = data;
   const fraudEvidence = Array.isArray(claim.fraud_evidence) ? claim.fraud_evidence : [];
+  const activePage = pages.find((p) => p.document_id === selectedDocId && p.page_number === targetPage) || null;
+  const hasDistinctOcrText =
+    activePage &&
+    activePage.raw_script_text &&
+    activePage.english_text &&
+    activePage.raw_script_text.trim() !== activePage.english_text.trim();
+
+  function handleJumpToFieldCitation(cite) {
+    if (!cite) return;
+    if (cite.document_id) {
+      setSelectedDocId(cite.document_id);
+      setTargetPage(cite.page_number || 1);
+      return;
+    }
+    const match = findDocumentForCitation({ document_filename: cite.document_filename, source_page: cite.page_number });
+    if (match) {
+      setSelectedDocId(match.id);
+      setTargetPage(cite.page_number || 1);
+    }
+  }
 
   function findDocumentForCitation(li) {
     if (!documents?.length) return null;
@@ -697,6 +767,34 @@ function ClaimDetailView({ claimId, onBack }) {
               </div>
             )}
           </div>
+          {hasDistinctOcrText && (
+            <div className="mt-3 rounded-lg border border-slate-200 bg-slate-50 p-2.5 text-xs">
+              <button
+                type="button"
+                onClick={() => setShowPageOcr((v) => !v)}
+                className="flex w-full items-center justify-between font-medium text-slate-700"
+              >
+                <span>Extracted Page Text (Original / English) · p.{activePage.page_number} ({activePage.detected_language})</span>
+                <span className="text-sky-600">{showPageOcr ? 'Hide' : 'Show'}</span>
+              </button>
+              {showPageOcr && (
+                <div className="mt-2 grid grid-cols-1 gap-2 md:grid-cols-2">
+                  <div>
+                    <div className="mb-1 text-[11px] font-medium text-slate-500">Original Script</div>
+                    <pre className="max-h-36 overflow-auto whitespace-pre-wrap rounded bg-white p-2 text-slate-700">
+                      {activePage.raw_script_text}
+                    </pre>
+                  </div>
+                  <div>
+                    <div className="mb-1 text-[11px] font-medium text-slate-500">English Text</div>
+                    <pre className="max-h-36 overflow-auto whitespace-pre-wrap rounded bg-white p-2 text-slate-700">
+                      {activePage.english_text}
+                    </pre>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
         </div>
 
         {/* Decision + SOAP + Summary */}
@@ -720,6 +818,45 @@ function ClaimDetailView({ claimId, onBack }) {
             <div className="rounded-xl border border-sky-200 bg-sky-50/70 p-3">
               <div className="text-xs font-semibold text-sky-900">Decision Reason</div>
               <p className="mt-1 text-xs text-sky-800">{claim.decision_reason}</p>
+            </div>
+          )}
+
+          {claim.extracted_fields && (
+            <div className="rounded-xl border border-slate-200 bg-white p-3">
+              <div className="mb-2 text-xs font-semibold text-slate-800">Extracted Fields (click to jump to source)</div>
+              <div className="grid grid-cols-1 gap-2 text-xs sm:grid-cols-2">
+                {[
+                  ['patient_name', 'Patient Name', claim.extracted_fields.patient_name],
+                  ['patient_age', 'Patient Age', claim.extracted_fields.patient_age],
+                  ['hospital_name', 'Hospital', claim.extracted_fields.hospital_name],
+                  ['admission_date', 'Admission Date', claim.extracted_fields.admission_date],
+                  ['discharge_date', 'Discharge Date', claim.extracted_fields.discharge_date],
+                  ['length_of_stay_days', 'Length of Stay', claim.extracted_fields.length_of_stay_days != null ? `${claim.extracted_fields.length_of_stay_days} day(s)` : null],
+                  ['primary_diagnosis', 'Diagnosis', claim.extracted_fields.primary_diagnosis],
+                  ['room_category', 'Room Category', claim.extracted_fields.room_category],
+                  ['printed_bill_total', 'Total Billed', (claim.extracted_fields.printed_bill_total ?? claim.extracted_fields.total_billed) != null ? fmtMoney(claim.extracted_fields.printed_bill_total ?? claim.extracted_fields.total_billed) : null],
+                ].map(([key, label, value]) => {
+                  const cite = field_citations?.[key] || (key === 'printed_bill_total' ? field_citations?.total_billed : null);
+                  if (value === null || value === undefined || value === '') return null;
+                  return (
+                    <div key={key} className="flex flex-col rounded-lg border border-slate-100 bg-slate-50 px-2.5 py-1.5">
+                      <span className="text-[11px] text-slate-500">{label}</span>
+                      <div className="flex flex-wrap items-center justify-between gap-1">
+                        <span className="font-medium text-slate-900">{String(value)}</span>
+                        {cite && (
+                          <button
+                            type="button"
+                            onClick={() => handleJumpToFieldCitation(cite)}
+                            className="text-[11px] text-sky-600 hover:underline"
+                          >
+                            [{cite.document_filename || cite.page_type || 'doc'} · p.{cite.page_number || 1}]
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
             </div>
           )}
 
@@ -947,12 +1084,22 @@ function ClaimDetailView({ claimId, onBack }) {
                       <td className="px-3 py-2 text-right text-rose-700">{fmtMoney(li.deducted_amount)}</td>
                       <td className="px-3 py-2 text-right text-emerald-700">{fmtMoney(li.payable_amount)}</td>
                       <td className="px-3 py-2 text-xs">
-                        <button
-                          onClick={() => setExpandedRule(expandedRule === li.id ? null : li.id)}
-                          className="text-sky-600 hover:underline"
-                        >
-                          {li.deduction_rule_code || 'trace'}
-                        </button>
+                        <div className="flex flex-col items-start gap-1">
+                          {(li.policy_citation?.clause || li.rule_trace_json?.policy_clause) && (
+                            <span className="inline-flex items-center rounded bg-indigo-50 px-1.5 py-0.5 text-[11px] font-medium text-indigo-700">
+                              {li.policy_citation?.clause || li.rule_trace_json?.policy_clause}
+                              {(li.policy_citation?.summary || li.rule_trace_json?.policy_rule_summary)
+                                ? ` — ${li.policy_citation?.summary || li.rule_trace_json?.policy_rule_summary}`
+                                : ''}
+                            </span>
+                          )}
+                          <button
+                            onClick={() => setExpandedRule(expandedRule === li.id ? null : li.id)}
+                            className="text-sky-600 hover:underline"
+                          >
+                            {li.deduction_rule_code || 'trace'}
+                          </button>
+                        </div>
                       </td>
                     </tr>
                     {expandedRule === li.id && (
@@ -1065,6 +1212,8 @@ export default function App() {
   const [user, setUser] = useState(() => (getToken() ? getStoredUser() : null));
   const [topTab, setTopTab] = useState('claims');
   const [claims, setClaims] = useState([]);
+  const [metrics, setMetrics] = useState(null);
+  const [queueMode, setQueueMode] = useState('all');
   const [statusFilter, setStatusFilter] = useState('');
   const [decisionFilter, setDecisionFilter] = useState('');
   const [search, setSearch] = useState('');
@@ -1087,14 +1236,27 @@ export default function App() {
     setLoading(true);
     setError('');
     try {
-      const items = await listClaims({ status: statusFilter, decision: decisionFilter, search });
+      const [items, turnaround] = await Promise.all([
+        listClaims({ status: statusFilter, decision: decisionFilter, search }),
+        getTurnaroundMetrics().catch(() => null),
+      ]);
       setClaims(items);
+      if (turnaround) setMetrics(turnaround);
     } catch (err) {
       setError(err.message);
     } finally {
       setLoading(false);
     }
   }, [user, statusFilter, decisionFilter, search]);
+
+  const visibleClaims = queueMode === 'needs_action'
+    ? claims.filter((c) =>
+        c.status === 'failed' ||
+        c.decision === 'query' ||
+        (Array.isArray(c.fraud_flags) && c.fraud_flags.length > 0) ||
+        (c.network_hospital === null && c.status === 'ready')
+      )
+    : claims;
 
   useEffect(() => {
     if (topTab === 'claims') {
@@ -1169,7 +1331,52 @@ export default function App() {
           />
         ) : (
           <div className="space-y-4">
+            {metrics && (
+              <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
+                <div className="rounded-xl border border-slate-200 bg-white p-3">
+                  <div className="text-[11px] text-slate-500">Avg AI TAT</div>
+                  <div className="mt-0.5 text-sm font-semibold text-slate-900">{fmtMs(metrics.avg_ai_processing_ms)}</div>
+                </div>
+                <div className="rounded-xl border border-slate-200 bg-white p-3">
+                  <div className="text-[11px] text-slate-500">P95 AI TAT</div>
+                  <div className="mt-0.5 text-sm font-semibold text-slate-900">{fmtMs(metrics.p95_ai_processing_ms)}</div>
+                </div>
+                <div className="rounded-xl border border-slate-200 bg-white p-3">
+                  <div className="text-[11px] text-slate-500">Avg Review TAT</div>
+                  <div className="mt-0.5 text-sm font-semibold text-slate-900">{metrics.reviewed_claims > 0 ? fmtMs(metrics.avg_officer_review_ms) : '—'}</div>
+                </div>
+                <div className="rounded-xl border border-slate-200 bg-white p-3">
+                  <div className="text-[11px] text-slate-500">STP %</div>
+                  <div className="mt-0.5 text-sm font-semibold text-emerald-700">{metrics.stp_rate_pct}%</div>
+                </div>
+                <div className="rounded-xl border border-slate-200 bg-white p-3">
+                  <div className="text-[11px] text-slate-500">Override %</div>
+                  <div className="mt-0.5 text-sm font-semibold text-amber-700">{metrics.override_rate_pct}%</div>
+                </div>
+                <div className="rounded-xl border border-slate-200 bg-white p-3">
+                  <div className="text-[11px] text-slate-500">Avg ₹/Claim</div>
+                  <div className="mt-0.5 text-sm font-semibold text-slate-900">{fmtInrCost(metrics.avg_cost_inr_per_claim)}</div>
+                </div>
+              </div>
+            )}
+
             <div className="flex flex-wrap items-center gap-2">
+              <div className="flex items-center rounded-lg border border-slate-300 bg-white p-0.5 text-xs">
+                <button
+                  type="button"
+                  onClick={() => setQueueMode('all')}
+                  className={`rounded-md px-2.5 py-1 font-medium ${queueMode === 'all' ? 'bg-slate-900 text-white' : 'text-slate-600 hover:bg-slate-100'}`}
+                >
+                  All Claims ({metrics?.total_claims ?? claims.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setQueueMode('needs_action')}
+                  className={`rounded-md px-2.5 py-1 font-medium ${queueMode === 'needs_action' ? 'bg-amber-600 text-white' : 'text-slate-600 hover:bg-slate-100'}`}
+                >
+                  Needs Action ({metrics?.needs_action_count ?? 0})
+                </button>
+              </div>
               <input
                 type="text"
                 placeholder="Search claim ID, policy, or patient..."
@@ -1232,12 +1439,12 @@ export default function App() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {loading && claims.length === 0 ? (
+                  {loading && visibleClaims.length === 0 ? (
                     <tr><td colSpan={10} className="px-4 py-8 text-center text-slate-400">Loading…</td></tr>
-                  ) : claims.length === 0 ? (
+                  ) : visibleClaims.length === 0 ? (
                     <tr><td colSpan={10} className="px-4 py-8 text-center text-slate-400">No claims found.</td></tr>
                   ) : (
-                    claims.map((c) => (
+                    visibleClaims.map((c) => (
                       <tr
                         key={c.id}
                         onClick={() => setSelectedClaimId(c.id)}
