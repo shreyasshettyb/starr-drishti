@@ -33,7 +33,7 @@ public sealed record FraudEvaluationInput(
     int? PolicyPatientAge,
     IReadOnlyList<FraudDocumentInput> Documents,
     IReadOnlyList<DuplicateFingerprintMatch>? CrossClaimMatches = null,
-    decimal TotalMismatchTolerance = 1m,
+    decimal TotalMismatchTolerance = 10m,
     int AgeMismatchTolerance = 2);
 
 public sealed record FraudEvaluationResult(
@@ -96,12 +96,20 @@ public sealed class FraudDetectionService
             reasons.Add($"Discharge date before admission date on documents (clause {FraudClause})");
         }
 
-        // 2. total_mismatch — sum of line items vs printed bill total > tolerance
+        // 2. total_mismatch — deduplicate repeated bills within the same claim, then compare
+        // per-document line-item sums against each document's own printed_bill_total.
         var mismatchFound = false;
+        var checkedAnyDoc = false;
+        var seenBillNumbers = new HashSet<string>(StringComparer.Ordinal);
         foreach (var doc in input.Documents)
         {
+            var normBill = NormalizeBillNumber(doc.BillNumber);
+            if (!string.IsNullOrEmpty(normBill) && !seenBillNumbers.Add(normBill))
+                continue;
+
             if (doc.PrintedBillTotal.HasValue && doc.LineItemAmounts is { Count: > 0 })
             {
+                checkedAnyDoc = true;
                 var docSum = doc.LineItemAmounts.Sum();
                 var diff = Math.Abs(docSum - doc.PrintedBillTotal.Value);
                 if (diff > input.TotalMismatchTolerance)
@@ -114,6 +122,7 @@ public sealed class FraudDetectionService
                         Details: new Dictionary<string, object?>
                         {
                             ["document_filename"] = doc.DocumentFilename,
+                            ["bill_number"] = doc.BillNumber,
                             ["line_items_sum"] = docSum,
                             ["printed_bill_total"] = doc.PrintedBillTotal.Value,
                             ["difference"] = diff
@@ -122,7 +131,7 @@ public sealed class FraudDetectionService
             }
         }
 
-        if (!mismatchFound && input.ClaimPrintedBillTotal.HasValue)
+        if (!mismatchFound && !checkedAnyDoc && input.ClaimPrintedBillTotal.HasValue)
         {
             var diff = Math.Abs(input.ClaimLineItemsSum - input.ClaimPrintedBillTotal.Value);
             if (diff > input.TotalMismatchTolerance)

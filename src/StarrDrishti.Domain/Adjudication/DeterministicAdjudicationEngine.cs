@@ -229,6 +229,8 @@ public sealed class DeterministicAdjudicationEngine
         var icuCapPerDay = plan.IcuPerDayCap.ComputeDailyCap(input.SumInsured);
         var stayDays = ComputeStayDays(input);
         decimal? proportionateFactor = null;
+        decimal subtotalAfterProportionate = 0m;
+        var appliedProportionate = false;
 
         if (claimType.ApplyRoomCap)
         {
@@ -243,11 +245,17 @@ public sealed class DeterministicAdjudicationEngine
             var regularRoomBilled = roomItems.Where(w => w.Category != "icu").Sum(w => w.Payable);
 
             decimal? factor = null;
+            decimal? propNum = null;
+            decimal? propDen = null;
             if (regularRoomBilled > 0m)
             {
                 var maxAllowed = roomCapPerDay * stayDays;
                 if (regularRoomBilled > maxAllowed)
+                {
                     factor = maxAllowed / regularRoomBilled;
+                    propNum = maxAllowed;
+                    propDen = regularRoomBilled;
+                }
             }
             if (icuBilled > 0m)
             {
@@ -255,17 +263,34 @@ public sealed class DeterministicAdjudicationEngine
                 if (icuBilled > maxAllowedIcu)
                 {
                     var icuFactor = maxAllowedIcu / icuBilled;
-                    factor = factor.HasValue ? Math.Min(factor.Value, icuFactor) : icuFactor;
+                    if (!factor.HasValue || icuFactor < factor.Value)
+                    {
+                        factor = icuFactor;
+                        propNum = maxAllowedIcu;
+                        propDen = icuBilled;
+                    }
                 }
             }
             if (isIcuStay && icuBilled == 0m && regularRoomBilled > 0m)
             {
                 var maxAllowedIcu = icuCapPerDay * stayDays;
-                factor = regularRoomBilled > maxAllowedIcu ? maxAllowedIcu / regularRoomBilled : null;
+                if (regularRoomBilled > maxAllowedIcu)
+                {
+                    factor = maxAllowedIcu / regularRoomBilled;
+                    propNum = maxAllowedIcu;
+                    propDen = regularRoomBilled;
+                }
+                else
+                {
+                    factor = null;
+                    propNum = null;
+                    propDen = null;
+                }
             }
 
-            if (factor.HasValue && factor.Value < 1m)
+            if (factor.HasValue && factor.Value < 1m && propNum.HasValue && propDen.HasValue)
             {
+                appliedProportionate = true;
                 proportionateFactor = factor.Value;
                 var propCategories = new HashSet<string>(
                     rules.ProportionateCategories.Select(NormalizeCategory),
@@ -275,21 +300,35 @@ public sealed class DeterministicAdjudicationEngine
                 clauses.Add(plan.Clauses.Proportionate);
                 nonMinorClauseApplied = true;
 
+                decimal propBeforeTotal = 0m;
+                decimal nonPropTotal = 0m;
                 foreach (var w in workingItems.Where(w => !w.IsDuplicate && w.Payable > 0m))
                 {
                     if (!propCategories.Contains(w.Category) && w.Category != "icu")
+                    {
+                        nonPropTotal += w.Payable;
                         continue;
+                    }
 
                     var before = w.Payable;
-                    w.Payable = before * factor.Value;
+                    propBeforeTotal += before;
+                    w.Payable = (before * propNum.Value) / propDen.Value;
                     var ruleCode = IsRoomOrIcuCategory(w.Category) ? "ROOM_CAP_4_1" : "PROPORTIONATE_4_2";
                     w.RuleCode ??= ruleCode;
                     w.Steps.Add($"{ruleCode}:factor={factor.Value:0.######}:{before:0.##}->{w.Payable:0.##}");
                 }
+
+                // Compute exact claim-level proportionate subtotal using full numerator/denominator
+                // so repeating decimals (e.g. .4999999... vs .5) don't lose ₹1 on final rounding.
+                subtotalAfterProportionate = nonPropTotal + (propBeforeTotal * propNum.Value) / propDen.Value;
             }
         }
 
-        var subtotalAfterProportionate = workingItems.Where(w => !w.IsDuplicate).Sum(w => w.Payable);
+        if (!appliedProportionate)
+        {
+            subtotalAfterProportionate = workingItems.Where(w => !w.IsDuplicate).Sum(w => w.Payable);
+        }
+
         var currentPayable = subtotalAfterProportionate;
 
         // (c) Clause 4.3 cataract sub-limit (applied AFTER room/non-payable deductions)

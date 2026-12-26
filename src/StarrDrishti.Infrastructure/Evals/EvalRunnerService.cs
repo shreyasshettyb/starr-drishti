@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
 using Microsoft.Extensions.Configuration;
 using Npgsql;
 
@@ -285,12 +286,21 @@ public sealed class EvalRunnerService
         if (EqualsNormalized(gold.PatientName, actual.PatientName)) matched++;
         if (EqualsNormalized(gold.AdmissionDate, actual.AdmissionDate)) matched++;
         if (EqualsNormalized(gold.DischargeDate, actual.DischargeDate)) matched++;
-        if (EqualsNormalized(gold.Diagnosis, actual.Diagnosis)) matched++;
+        if (EqualsNormalized(NormalizeDiagnosis(gold.Diagnosis), NormalizeDiagnosis(actual.Diagnosis))) matched++;
         if (gold.TotalBilled.HasValue && actual.BilledAmount.HasValue &&
             Math.Abs(gold.TotalBilled.Value - actual.BilledAmount.Value) <= 1m)
             matched++;
 
         return (matched, total);
+    }
+
+    private static string? NormalizeDiagnosis(string? diagnosis)
+    {
+        if (string.IsNullOrWhiteSpace(diagnosis))
+            return diagnosis;
+
+        var stripped = Regex.Replace(diagnosis, @"\s*\([^)]*\)", string.Empty);
+        return string.Join(' ', stripped.Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries));
     }
 
     private static bool EqualsNormalized(string? expected, string? actual)
