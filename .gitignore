@@ -11,3 +11,4 @@ evals/raw/
 evals/reports/
 src/StarrDrishti.Api/appsettings.Development.json
 docs/OCI_DEPLOY.md
+bulk-upload-script-prod.ps1

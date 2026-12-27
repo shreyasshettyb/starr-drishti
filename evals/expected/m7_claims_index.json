@@ -1,0 +1,56 @@
+[
+ {
+  "claim_id": "M7_001",
+  "policy_number": "STH2401961",
+  "network": true,
+  "files": [
+   "bill.pdf",
+   "discharge_summary.pdf"
+  ]
+ },
+ {
+  "claim_id": "M7_002",
+  "policy_number": "STH2400074",
+  "network": true,
+  "files": [
+   "bill.pdf",
+   "discharge_summary.pdf"
+  ]
+ },
+ {
+  "claim_id": "M7_003",
+  "policy_number": "STH2402405",
+  "network": false,
+  "files": [
+   "bill.pdf",
+   "discharge_summary.pdf"
+  ]
+ },
+ {
+  "claim_id": "M7_004",
+  "policy_number": "STH2400962",
+  "network": false,
+  "files": [
+   "bill.pdf",
+   "discharge_summary.pdf"
+  ]
+ },
+ {
+  "claim_id": "M7_005",
+  "policy_number": "STH2400814",
+  "network": false,
+  "files": [
+   "bill.pdf",
+   "discharge_summary.pdf"
+  ]
+ },
+ {
+  "claim_id": "M7_006",
+  "policy_number": "STH2400222",
+  "network": false,
+  "files": [
+   "bill.pdf",
+   "discharge_summary.pdf"
+  ]
+ }
+]
