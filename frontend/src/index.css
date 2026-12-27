@@ -20,6 +20,7 @@
   --text-secondary: #334155;
   --text-muted: #64748B;
   --text-faint: #94A3B8;
+  --logo-accent: #0D9488;
 
   /* Unique Royal Indigo-Sapphire accent */
   --accent: #4F46E5;
@@ -84,6 +85,7 @@
   --text-secondary: #CBD5E1;
   --text-muted: #94A3B8;
   --text-faint: #64748B;
+  --logo-accent: #2DD4BF;
 
   --accent: #6366F1;
   --accent-secondary: #3B82F6;

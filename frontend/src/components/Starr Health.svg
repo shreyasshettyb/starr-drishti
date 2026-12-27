@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="16 12 316 74" width="100%" height="100%" role="img" aria-labelledby="starr-health-title starr-health-desc">
+  <title id="starr-health-title">Starr Health Logo</title>
+  <desc id="starr-health-desc">A shield emblem with a medical cross and a four-point star beside the Starr Health wordmark.</desc>
+
+  <defs>
+    <linearGradient id="starrShieldGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0F4C81" />
+      <stop offset="100%" stop-color="#0D9488" />
+    </linearGradient>
+    <linearGradient id="starrSparkGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#2DD4BF" />
+      <stop offset="100%" stop-color="#14B8A6" />
+    </linearGradient>
+  </defs>
+
+  
+  <g transform="translate(14, 10)">
+    
+    <path d="M34 4 L58 13.5 C60.4 14.4 62 16.8 62 19.4 V37.5 C62 54.2 49.6 66.8 35.8 71.7 C34.6 72.1 33.4 72.1 32.2 71.7 C18.4 66.8 6 54.2 6 37.5 V19.4 C6 16.8 7.6 14.4 10 13.5 Z" fill="url(#starrShieldGrad)" />
+
+    
+    <rect x="30.5" y="21" width="7" height="26" rx="3.5" fill="#FFFFFF" />
+    <rect x="21" y="30.5" width="26" height="7" rx="3.5" fill="#FFFFFF" />
+
+    
+    <path d="M52 8 L54.6 14.4 L61 17 L54.6 19.6 L52 26 L49.4 19.6 L43 17 L49.4 14.4 Z" fill="url(#starrSparkGrad)" stroke="#0F4C81" stroke-width="1.5" stroke-linejoin="round" />
+  </g>
+
+  
+  <g transform="translate(96, 54)">
+    <text x="0" y="0" font-family="Inter, -apple-system, BlinkMacSystemFont, &#39;Segoe UI&#39;, Roboto, sans-serif" font-size="34" font-weight="700" letter-spacing="-0.8" fill="var(--text-primary, #0F172A)">
+      Starr<tspan font-weight="400" fill="var(--logo-accent, #0D9488)"> Health</tspan>
+    </text>
+    <text x="1" y="20" font-family="Inter, -apple-system, BlinkMacSystemFont, &#39;Segoe UI&#39;, Roboto, sans-serif" font-size="9.5" font-weight="600" letter-spacing="2.1" fill="var(--text-muted, #64748B)">
+      CARE &amp; COVERAGE YOU CAN TRUST
+    </text>
+  </g>
+</svg>

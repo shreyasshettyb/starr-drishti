@@ -27,6 +27,7 @@ import {
   PayableBreakdownBar,
   StageLatencyChart,
 } from './components/MiniCharts.jsx';
+import starrHealthSvg from './components/Starr Health.svg?raw';
 
 const THEME_KEY = 'starr_theme';
 
@@ -74,13 +75,12 @@ function Badge({ children, tone = 'slate', dot = false }) {
   );
 }
 
-function BrandMark() {
+function BrandMark({ className = 'h-10' }) {
   return (
-    <div className="brand-gradient flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-white shadow-sm">
-      <svg viewBox="0 0 24 24" className="h-4 w-4" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
-        <path d="M12 3v18M3 12h18" />
-      </svg>
-    </div>
+    <div
+      className={`inline-flex shrink-0 items-center [&>svg]:h-full [&>svg]:w-auto ${className}`}
+      dangerouslySetInnerHTML={{ __html: starrHealthSvg }}
+    />
   );
 }
 
@@ -274,16 +274,11 @@ function LoginScreen({ onLoggedIn, theme, onToggleTheme }) {
         <ThemeToggle theme={theme} onToggle={onToggleTheme} />
       </div>
       <div className="panel w-full max-w-sm p-7">
-        <div className="flex items-center gap-2.5">
-          <BrandMark />
-          <div>
-            <h1 className="text-base font-semibold leading-tight" style={{ color: 'var(--text-primary)' }}>
-              StarrDrishti
-            </h1>
-            <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
-              Health Claims Admin Panel
-            </p>
-          </div>
+        <div className="flex flex-col items-start gap-1">
+          <BrandMark className="h-12" />
+          <p className="text-xs font-medium" style={{ color: 'var(--text-muted)' }}>
+            StarrDrishti · Health Claims Admin Panel
+          </p>
         </div>
         <p className="mt-4 text-xs leading-relaxed" style={{ color: 'var(--text-muted)' }}>
           Sign in to review extracted hospital bills, verify policy deductions, and manage claim payouts.
@@ -297,7 +292,7 @@ function LoginScreen({ onLoggedIn, theme, onToggleTheme }) {
               value={email}
               onChange={(e) => setEmail(e.target.value)}
               className="field-input mt-1 w-full px-3 py-2 text-sm"
-              placeholder="officer@starr.local"
+              placeholder="officer@starrhealth.in"
             />
           </div>
           <div>
@@ -311,6 +306,9 @@ function LoginScreen({ onLoggedIn, theme, onToggleTheme }) {
               placeholder="Enter password"
             />
           </div>
+          <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
+            Demo Officer Email:<span className="font-mono-num">officer@starrhealth.in</span>, Password: <span className="font-mono-num">0zKmpffRSw4a7</span>
+          </p>
           {error && (
             <p
               className="rounded-lg border px-3 py-2 text-xs"
@@ -399,10 +397,8 @@ function UploadClaimModal({ onClose, onUploaded }) {
                 onChange={(e) => setClaimType(e.target.value)}
                 className="field-input mt-1 w-full px-3 py-2 text-sm"
               >
-                <option value="inpatient">inpatient</option>
-                <option value="daycare">daycare</option>
-                <option value="cataract">cataract</option>
-                <option value="accident">accident</option>
+                <option value="inpatient">Inpatient</option>
+                <option value="daycare">Daycare</option>
               </select>
             </div>
             <div className="flex items-end pb-2">
@@ -414,13 +410,21 @@ function UploadClaimModal({ onClose, onUploaded }) {
           </div>
           <div>
             <label className="block text-xs font-medium" style={{ color: 'var(--text-secondary)' }}>Documents *</label>
-            <input
-              type="file"
-              multiple
-              accept=".pdf,.jpg,.jpeg,.png"
-              onChange={(e) => setFiles(Array.from(e.target.files || []))}
-              className="field-input mt-1 w-full px-2.5 py-2 text-xs"
-            />
+            <label className="mt-1 inline-flex cursor-pointer items-center justify-center rounded-lg bg-gradient-to-r from-purple-600 via-violet-600 to-indigo-600 px-4 py-2 text-xs font-medium text-white shadow-sm transition hover:from-purple-700 hover:via-violet-700 hover:to-indigo-700 focus-within:ring-2 focus-within:ring-purple-500 focus-within:ring-offset-2">
+              <span>Choose files</span>
+              <input
+                type="file"
+                multiple
+                accept=".pdf,.jpg,.jpeg,.png"
+                onChange={(e) => setFiles(Array.from(e.target.files || []))}
+                className="sr-only"
+              />
+            </label>
+            {files.length > 0 && (
+              <span className="ml-2 text-xs text-gray-600">
+                {files.length} {files.length === 1 ? "file" : "files"} selected
+              </span>
+            )}
           </div>
           {error && (
             <div className="rounded-lg border px-3 py-2 text-xs" style={{ backgroundColor: 'var(--danger-soft)', borderColor: 'var(--danger-border)', color: 'var(--danger-text)' }}>
@@ -486,7 +490,7 @@ function EvalsView() {
       });
       setNotes('');
       if (result?.id) setSelectedRunId(result.id);
-      setMsg(persist ? 'Gold-set evaluation completed and claim updates persisted.' : 'Gold-set dry-run evaluation completed.');
+      setMsg(persist ? 'Evaluation completed and claim updates persisted.' : 'Dry-run evaluation completed.');
       await loadRuns();
     } catch (err) {
       setError(err.message);
@@ -1651,12 +1655,8 @@ export default function App() {
         className={`sidebar-surface fixed inset-y-0 left-0 z-40 flex w-60 flex-col border-r transition-transform lg:sticky lg:top-0 lg:h-screen lg:translate-x-0 ${sidebarOpen ? 'translate-x-0' : '-translate-x-full'}`}
         style={{ borderColor: 'var(--border-subtle)' }}
       >
-        <div className="flex h-16 items-center gap-2.5 border-b px-5" style={{ borderColor: 'var(--border-subtle)' }}>
-          <BrandMark />
-          <div>
-            <div className="text-sm font-semibold leading-none" style={{ color: 'var(--text-primary)' }}>StarrDrishti</div>
-            <div className="mt-1 text-[11px]" style={{ color: 'var(--text-muted)' }}>Claims Admin</div>
-          </div>
+        <div className="flex h-16 items-center border-b px-4" style={{ borderColor: 'var(--border-subtle)' }}>
+          <BrandMark className="h-11" />
         </div>
 
         <nav className="flex-1 overflow-y-auto px-3 py-4 space-y-5">
