@@ -660,7 +660,11 @@ public sealed class DeterministicAdjudicationEngine
     {
         "NON_PAYABLE_5_1" => ($"Clause {plan.Clauses.NonPayables}", "Non-payable consumables excluded"),
         "ROOM_CAP_4_1" => ($"Clause {plan.Clauses.RoomCap}", "Room/ICU rent capped per day as per plan"),
-        "PROPORTIONATE_4_2" => ($"Clause {plan.Clauses.Proportionate}", "Room rent capped at 1% SI/day with proportionate deduction"),
+        "PROPORTIONATE_4_2" => (
+            $"Clause {plan.Clauses.Proportionate}",
+            string.Equals(plan.RoomPerDayCap.Type, "percent_of_sum_insured", StringComparison.OrdinalIgnoreCase)
+                ? $"Room rent capped at {plan.RoomPerDayCap.Value * 100m:0.##}% SI/day with proportionate deduction"
+                : $"Room rent capped at INR {plan.RoomPerDayCap.Value:N0}/day with proportionate deduction"),
         "CATARACT_CAP_4_3" => ($"Clause {plan.Clauses.Cataract}", "Cataract sub-limit"),
         "NON_NETWORK_COPAY" => ("M7 Clause 4.5", "Non-network 15% co-pay, 30% total cap"),
         "CO_PAY_6_1" => hasNonNetworkCopay

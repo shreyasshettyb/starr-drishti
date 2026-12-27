@@ -605,37 +605,110 @@ app.MapGet("/api/claims", async (
             c.claim_type,
             c.network_hospital,
             c.decision_reason,
-            c.rule_version
+            c.rule_version,
+            c.extracted_fields->>'hospital_name' AS hospital_name
         FROM claims c
         {whereSql}
         ORDER BY c.created_at DESC
         LIMIT 200;
         """;
 
-    var items = new List<object>();
-    await using var reader = await cmd.ExecuteReaderAsync(ct);
-    while (await reader.ReadAsync(ct))
+    var rows = new List<(
+        Guid Id,
+        string ExternalClaimId,
+        string PolicyNumber,
+        string? PatientName,
+        string Status,
+        string? Decision,
+        decimal? BilledAmount,
+        decimal? PayableAmount,
+        string[] FraudFlags,
+        string? SoapStatus,
+        DateTimeOffset CreatedAt,
+        string ClaimType,
+        bool? NetworkHospital,
+        string? DecisionReason,
+        string RuleVersion,
+        string? HospitalName)>();
+
+    await using (var reader = await cmd.ExecuteReaderAsync(ct))
     {
-        items.Add(new
+        while (await reader.ReadAsync(ct))
         {
-            id = reader.GetGuid(0),
-            external_claim_id = reader.GetString(1),
-            policy_number = reader.GetString(2),
-            patient_name = reader.IsDBNull(3) ? null : reader.GetString(3),
-            status = reader.GetString(4),
-            decision = reader.IsDBNull(5) ? null : reader.GetString(5),
-            billed_amount = reader.IsDBNull(6) ? (decimal?)null : reader.GetDecimal(6),
-            payable_amount = reader.IsDBNull(7) ? (decimal?)null : reader.GetDecimal(7),
-            fraud_flags = reader.IsDBNull(8) ? Array.Empty<string>() : reader.GetFieldValue<string[]>(8),
-            soap_status = reader.IsDBNull(9) ? null : reader.GetString(9),
-            created_at = reader.GetFieldValue<DateTimeOffset>(10),
-            claim_type = reader.IsDBNull(11) ? "inpatient" : reader.GetString(11),
-            network_hospital = reader.IsDBNull(12) ? (bool?)null : reader.GetBoolean(12),
-            effective_network_hospital = reader.IsDBNull(12) ? (bool?)null : reader.GetBoolean(12),
-            decision_reason = reader.IsDBNull(13) ? null : reader.GetString(13),
-            rule_version = reader.IsDBNull(14) ? "v1" : reader.GetString(14)
-        });
+            rows.Add((
+                reader.GetGuid(0),
+                reader.GetString(1),
+                reader.GetString(2),
+                reader.IsDBNull(3) ? null : reader.GetString(3),
+                reader.GetString(4),
+                reader.IsDBNull(5) ? null : reader.GetString(5),
+                reader.IsDBNull(6) ? (decimal?)null : reader.GetDecimal(6),
+                reader.IsDBNull(7) ? (decimal?)null : reader.GetDecimal(7),
+                reader.IsDBNull(8) ? Array.Empty<string>() : reader.GetFieldValue<string[]>(8),
+                reader.IsDBNull(9) ? null : reader.GetString(9),
+                reader.GetFieldValue<DateTimeOffset>(10),
+                reader.IsDBNull(11) ? "inpatient" : reader.GetString(11),
+                reader.IsDBNull(12) ? (bool?)null : reader.GetBoolean(12),
+                reader.IsDBNull(13) ? null : reader.GetString(13),
+                reader.IsDBNull(14) ? "v1" : reader.GetString(14),
+                reader.IsDBNull(15) ? null : reader.GetString(15)
+            ));
+        }
     }
+
+    var networkHospitalsByRule = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+    var versionsNeedingLookup = rows
+        .Where(r => !r.NetworkHospital.HasValue && !string.IsNullOrWhiteSpace(r.HospitalName))
+        .Select(r => r.RuleVersion)
+        .Distinct(StringComparer.OrdinalIgnoreCase)
+        .ToArray();
+
+    if (versionsNeedingLookup.Length > 0)
+    {
+        await using var rsCmd = new NpgsqlCommand(
+            "SELECT version, rules_json::text FROM policy_rulesets WHERE version = ANY(@versions);", conn);
+        rsCmd.Parameters.AddWithValue("versions", versionsNeedingLookup);
+        await using var rsReader = await rsCmd.ExecuteReaderAsync(ct);
+        while (await rsReader.ReadAsync(ct))
+        {
+            var rulesCfg = RulesetConfig.FromJson(rsReader.GetString(1));
+            networkHospitalsByRule[rsReader.GetString(0)] = new HashSet<string>(
+                rulesCfg.NetworkHospitals.Select(h => h.Trim()),
+                StringComparer.OrdinalIgnoreCase);
+        }
+    }
+
+    var items = rows.Select(r =>
+    {
+        bool? effectiveNetwork = r.NetworkHospital;
+        if (!effectiveNetwork.HasValue &&
+            !string.IsNullOrWhiteSpace(r.HospitalName) &&
+            networkHospitalsByRule.TryGetValue(r.RuleVersion, out var knownHospitals) &&
+            knownHospitals.Contains(r.HospitalName.Trim()))
+        {
+            effectiveNetwork = true;
+        }
+
+        return (object)new
+        {
+            id = r.Id,
+            external_claim_id = r.ExternalClaimId,
+            policy_number = r.PolicyNumber,
+            patient_name = r.PatientName,
+            status = r.Status,
+            decision = r.Decision,
+            billed_amount = r.BilledAmount,
+            payable_amount = r.PayableAmount,
+            fraud_flags = r.FraudFlags,
+            soap_status = r.SoapStatus,
+            created_at = r.CreatedAt,
+            claim_type = r.ClaimType,
+            network_hospital = r.NetworkHospital,
+            effective_network_hospital = effectiveNetwork,
+            decision_reason = r.DecisionReason,
+            rule_version = r.RuleVersion
+        };
+    }).ToList();
 
     return Results.Ok(items);
 })
@@ -1497,7 +1570,13 @@ app.MapPost("/api/claims", async (
     var policyNumber = form["policy_number"].ToString().Trim();
     var externalClaimId = form["external_claim_id"].ToString().Trim();
     var claimType = string.IsNullOrWhiteSpace(form["claim_type"]) ? "inpatient" : form["claim_type"].ToString().Trim();
-    var networkHospital = !string.Equals(form["network_hospital"], "false", StringComparison.OrdinalIgnoreCase);
+    var rawNetwork = form["network_hospital"].ToString().Trim();
+    bool? networkHospital = rawNetwork.ToLowerInvariant() switch
+    {
+        "true" => true,
+        "false" => false,
+        _ => null
+    };
 
     if (string.IsNullOrWhiteSpace(policyNumber))
         return Results.BadRequest(new { error = "policy_number is required." });
@@ -1556,7 +1635,7 @@ app.MapPost("/api/claims", async (
             cmd.Parameters.AddWithValue("id", claimId);
             cmd.Parameters.AddWithValue("extId", externalClaimId);
             cmd.Parameters.AddWithValue("policy", policyNumber);
-            cmd.Parameters.AddWithValue("network", networkHospital);
+            cmd.Parameters.AddWithValue("network", (object?)networkHospital ?? DBNull.Value);
             cmd.Parameters.AddWithValue("claimType", claimType);
             cmd.Parameters.AddWithValue("ruleVersion", activeRuleVersion);
             await cmd.ExecuteNonQueryAsync(ct);

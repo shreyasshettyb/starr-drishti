@@ -427,8 +427,11 @@ public sealed class PostgresAdjudicationEngine : IAdjudicationEngine
         {
             if (doc.Pages is null)
                 continue;
+            var isDischargeDoc = string.Equals(doc.DocumentType, "discharge", StringComparison.OrdinalIgnoreCase);
             foreach (var page in doc.Pages)
             {
+                if (!isDischargeDoc && !string.Equals(page.PageType, "discharge", StringComparison.OrdinalIgnoreCase))
+                    continue;
                 if (!string.IsNullOrWhiteSpace(page.EnglishText))
                     texts.Add(page.EnglishText);
                 if (!string.IsNullOrWhiteSpace(page.RawScriptText))

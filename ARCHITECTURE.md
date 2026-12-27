@@ -26,7 +26,7 @@ flowchart LR
 
 ### M1 — India Data Residency, PII Vaulting & Provider Seam
 - **Storage & Database Residency**: Uploaded claim documents (`/data/files`) and PostgreSQL 16 data live on-premises or within Indian cloud regions.
-- **PII Tokenization Vault**: Direct patient identifiers are isolated/tokenized before outbound text-only policy reasoning and diagnostic logging (`PII_VAULT_ENABLED=true`).
+- **PII Residency Roadmap (`PII_VAULT_ENABLED`)**: The configuration flag is reserved for production PHI deployments where a dedicated PII tokenization vault will isolate direct patient identifiers before outbound text-only reasoning and diagnostic logging. Today, multimodal extraction sends raw PDFs/images directly to Gemini for OCR on synthetic competition data, so the vault is not yet active in code.
 - **`IDocumentIntelligenceProvider` Seam**: All document extraction sits behind an application-layer interface so Starr Health can swap Gemini Developer API for an in-country/on-prem VLM via DI without touching adjudication, fraud, or UI code.
 - *Compliance note*: The prototype uses synthetic competition data only. Production deployment requires in-country model inference before processing real PHI/PII.
 
