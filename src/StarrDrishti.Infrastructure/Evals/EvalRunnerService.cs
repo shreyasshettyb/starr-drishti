@@ -7,6 +7,7 @@ using Microsoft.Extensions.Configuration;
 using Npgsql;
 using StarrDrishti.Application.Interfaces;
 using StarrDrishti.Domain.Adjudication;
+using StarrDrishti.Domain.Evals;
 using StarrDrishti.Domain.Fraud;
 using StarrDrishti.Infrastructure.Adjudication;
 
@@ -192,9 +193,11 @@ public sealed class EvalRunnerService
         var comparisons = new List<EvalClaimComparison>(orderedClaimIds.Count);
         var decisionMatches = 0;
         var exactMatches = 0;
-        var totalAbsError = 0m;
         var totalFieldsMatched = 0;
         var totalFieldsCount = 0;
+        var totalTp = 0;
+        var totalFp = 0;
+        var totalFn = 0;
 
         foreach (var entryClaimId in orderedClaimIds)
         {
@@ -211,7 +214,7 @@ public sealed class EvalRunnerService
                                 string.Equals(gold.Decision, actualDecision, StringComparison.OrdinalIgnoreCase);
             var absError = actualPayable.HasValue
                 ? Math.Abs(gold.PayableAmount - actualPayable.Value)
-                : gold.PayableAmount;
+                : 0m;
             bool? claimTypeMatch = !string.IsNullOrWhiteSpace(gold.ExpectedClaimType)
                 ? (found && string.Equals(gold.ExpectedClaimType, actualClaimType, StringComparison.OrdinalIgnoreCase))
                 : null;
@@ -220,19 +223,30 @@ public sealed class EvalRunnerService
                              absError == 0m &&
                              (claimTypeMatch ?? true);
 
-            var (matched, total) = CompareFields(gold, actual);
+            var (matched, total, fp, fn) = CompareFields(gold, actual);
             if (!string.IsNullOrWhiteSpace(gold.ExpectedClaimType))
             {
                 total++;
-                if (claimTypeMatch == true) matched++;
+                if (claimTypeMatch == true)
+                {
+                    matched++;
+                }
+                else
+                {
+                    fn++;
+                    if (found && !string.IsNullOrWhiteSpace(actualClaimType))
+                        fp++;
+                }
             }
 
             totalFieldsMatched += matched;
             totalFieldsCount += total;
+            totalTp += matched;
+            totalFp += fp;
+            totalFn += fn;
 
             if (decisionMatch) decisionMatches++;
             if (exactMatch) exactMatches++;
-            totalAbsError += absError;
 
             var claimCostInr = found
                 ? ComputeCostInr(actual!.LlmTokensIn, actual.LlmTokensOut)
@@ -265,9 +279,9 @@ public sealed class EvalRunnerService
 
         var count = comparisons.Count;
         var decisionAccuracy = count > 0 ? Math.Round((decimal)decisionMatches / count, 4) : 0m;
-        var payableMae = count > 0 ? Math.Round(totalAbsError / count, 2) : 0m;
+        var payableMae = EvalMetricsCalculator.ComputePayableMae(comparisons.Select(c => (c.Found, c.AbsError)));
         var exactMatchPct = count > 0 ? Math.Round((decimal)exactMatches * 100m / count, 2) : 0m;
-        var fieldF1 = totalFieldsCount > 0 ? Math.Round((decimal)totalFieldsMatched / totalFieldsCount, 4) : 0m;
+        var fieldF1 = EvalMetricsCalculator.ComputeMicroF1(totalTp, totalFp, totalFn);
 
         var modelName = _config["GEMINI_PRIMARY_MODEL"] ?? _config["GEMINI_MODEL"] ?? "gemini-3.5-flash-lite";
         var promptVersion = _config["PROMPT_VERSION"] ?? "v1";
@@ -312,7 +326,7 @@ public sealed class EvalRunnerService
 
         return new EvalRunSummary(
             Id: runId,
-            RuleVersion: runRuleLabel,
+            RuleVersion: dbRuleVersion,
             DatasetName: datasetName,
             ModelName: modelName,
             PromptVersion: promptVersion,
@@ -1012,8 +1026,9 @@ public sealed class EvalRunnerService
             var tokensIn = reader.IsDBNull(11) ? 0 : reader.GetInt32(11);
             var tokensOut = reader.IsDBNull(12) ? 0 : reader.GetInt32(12);
             var stageTimingsJson = reader.IsDBNull(13) ? null : reader.GetString(13);
-            var totalLatencyMs = reader.IsDBNull(14) ? (decimal?)null : Math.Round((decimal)reader.GetDouble(14), 1);
+            var fallbackLatencyMs = reader.IsDBNull(14) ? (decimal?)null : Math.Round((decimal)reader.GetDouble(14), 1);
             var stageTimings = ParseStageTimings(stageTimingsJson);
+            var totalLatencyMs = EvalMetricsCalculator.ComputeTotalStageLatencyMs(stageTimings) ?? fallbackLatencyMs;
 
             string? patientName = null, admissionDate = null, dischargeDate = null, diagnosis = null;
             using (var doc = JsonDocument.Parse(extractedJson))
@@ -1094,22 +1109,48 @@ public sealed class EvalRunnerService
         return matches;
     }
 
-    private static (int Matched, int Total) CompareFields(GoldClaimEntry gold, ActualClaimRow? actual)
+    private static (int Matched, int Total, int FalsePositives, int FalseNegatives) CompareFields(GoldClaimEntry gold, ActualClaimRow? actual)
     {
         var total = 5;
         if (actual is null)
-            return (0, total);
+            return (0, total, 0, total);
 
         var matched = 0;
-        if (EqualsNormalized(gold.PatientName, actual.PatientName)) matched++;
-        if (EqualsNormalized(gold.AdmissionDate, actual.AdmissionDate)) matched++;
-        if (EqualsNormalized(gold.DischargeDate, actual.DischargeDate)) matched++;
-        if (EqualsNormalized(NormalizeDiagnosis(gold.Diagnosis), NormalizeDiagnosis(actual.Diagnosis))) matched++;
+        var fp = 0;
+        var fn = 0;
+
+        void ScoreString(string? expected, string? pred)
+        {
+            if (EqualsNormalized(expected, pred))
+            {
+                matched++;
+            }
+            else
+            {
+                fn++;
+                if (!string.IsNullOrWhiteSpace(pred))
+                    fp++;
+            }
+        }
+
+        ScoreString(gold.PatientName, actual.PatientName);
+        ScoreString(gold.AdmissionDate, actual.AdmissionDate);
+        ScoreString(gold.DischargeDate, actual.DischargeDate);
+        ScoreString(NormalizeDiagnosis(gold.Diagnosis), NormalizeDiagnosis(actual.Diagnosis));
+
         if (gold.TotalBilled.HasValue && actual.BilledAmount.HasValue &&
             Math.Abs(gold.TotalBilled.Value - actual.BilledAmount.Value) <= 1m)
+        {
             matched++;
+        }
+        else
+        {
+            fn++;
+            if (actual.BilledAmount.HasValue)
+                fp++;
+        }
 
-        return (matched, total);
+        return (matched, total, fp, fn);
     }
 
     private static string? NormalizeDiagnosis(string? diagnosis)

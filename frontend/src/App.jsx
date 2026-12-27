@@ -341,6 +341,22 @@ function UploadClaimModal({ onClose, onUploaded }) {
       setError('Please select at least one PDF/JPG/PNG file.');
       return;
     }
+    const allowedExt = /\.(pdf|jpe?g|png)$/i;
+    const maxBytes = 25 * 1024 * 1024;
+    for (const f of files) {
+      if (!allowedExt.test(f.name || '')) {
+        setError(`Unsupported file "${f.name}". Only PDF, JPG, and PNG files are allowed.`);
+        return;
+      }
+      if (!f.size || f.size <= 0) {
+        setError(`File "${f.name}" is empty (0 bytes) and cannot be uploaded.`);
+        return;
+      }
+      if (f.size > maxBytes) {
+        setError(`File "${f.name}" exceeds the 25 MB upload limit.`);
+        return;
+      }
+    }
     setError('');
     setBusy(true);
     try {

@@ -11,6 +11,7 @@ using StarrDrishti.Application.Interfaces;
 using StarrDrishti.Domain.Adjudication;
 using StarrDrishti.Domain.Copilot;
 using StarrDrishti.Domain.Fraud;
+using StarrDrishti.Domain.Validation;
 using StarrDrishti.Infrastructure.Adjudication;
 using StarrDrishti.Infrastructure.Ai;
 using StarrDrishti.Infrastructure.Evals;
@@ -450,6 +451,21 @@ app.MapGet("/api/metrics/turnaround", async (
     decimal stpRatePct = 0m, overrideRatePct = 0m, avgCostInr = 0m;
 
     await using (var cmd = new NpgsqlCommand("""
+        WITH ready_timings AS (
+            SELECT
+                c.id,
+                COALESCE(
+                    (
+                        SELECT SUM((kv.value)::double precision)
+                        FROM jsonb_each_text(c.stage_timings_ms) AS kv(key, value)
+                        WHERE jsonb_typeof(c.stage_timings_ms) = 'object'
+                          AND kv.value ~ '^-?[0-9]+(\.[0-9]+)?$'
+                    ),
+                    EXTRACT(EPOCH FROM (c.completed_at - c.created_at)) * 1000.0
+                ) AS ai_processing_ms
+            FROM claims c
+            WHERE c.status = 'ready' AND c.completed_at IS NOT NULL
+        )
         SELECT
             COUNT(*)::bigint AS total_claims,
             COUNT(*) FILTER (WHERE status = 'ready')::bigint AS ready_claims,
@@ -460,12 +476,24 @@ app.MapGet("/api/metrics/turnaround", async (
                    OR COALESCE(array_length(fraud_flags, 1), 0) > 0
                    OR (network_hospital IS NULL AND status = 'ready')
             )::bigint AS needs_action_count,
-            COALESCE(AVG(EXTRACT(EPOCH FROM (completed_at - created_at)) * 1000.0) FILTER (WHERE completed_at IS NOT NULL), 0) AS avg_ai_ms,
-            COALESCE(percentile_cont(0.95) WITHIN GROUP (ORDER BY EXTRACT(EPOCH FROM (completed_at - created_at)) * 1000.0) FILTER (WHERE completed_at IS NOT NULL), 0) AS p95_ai_ms,
+            COALESCE((SELECT AVG(ai_processing_ms) FROM ready_timings), 0) AS avg_ai_ms,
+            COALESCE((SELECT percentile_cont(0.95) WITHIN GROUP (ORDER BY ai_processing_ms) FROM ready_timings), 0) AS p95_ai_ms,
             COALESCE(AVG(EXTRACT(EPOCH FROM (reviewed_at - completed_at)) * 1000.0) FILTER (WHERE reviewed_at IS NOT NULL AND completed_at IS NOT NULL), 0) AS avg_review_ms,
             COALESCE(AVG(EXTRACT(EPOCH FROM (reviewed_at - created_at)) * 1000.0) FILTER (WHERE reviewed_at IS NOT NULL), 0) AS avg_e2e_ms,
-            COALESCE(100.0 * COUNT(*) FILTER (WHERE status = 'ready' AND decision = 'approve' AND override_reason IS NULL) / NULLIF(COUNT(*) FILTER (WHERE status = 'ready'), 0), 0) AS stp_rate_pct,
-            COALESCE(100.0 * COUNT(*) FILTER (WHERE status = 'ready' AND override_reason IS NOT NULL) / NULLIF(COUNT(*) FILTER (WHERE status = 'ready'), 0), 0) AS override_rate_pct,
+            COALESCE(
+                100.0 * COUNT(*) FILTER (
+                    WHERE status = 'ready'
+                      AND decision IN ('approve', 'partial', 'reject')
+                      AND override_reason IS NULL
+                      AND COALESCE(array_length(fraud_flags, 1), 0) = 0
+                ) / NULLIF(COUNT(*) FILTER (WHERE status = 'ready'), 0),
+                0
+            ) AS stp_rate_pct,
+            COALESCE(
+                100.0 * COUNT(*) FILTER (WHERE reviewed_at IS NOT NULL AND override_reason IS NOT NULL)
+                / NULLIF(COUNT(*) FILTER (WHERE reviewed_at IS NOT NULL), 0),
+                0
+            ) AS override_rate_pct,
             COALESCE(AVG(COALESCE(llm_tokens_in, 0)) FILTER (WHERE status = 'ready'), 0) AS avg_tokens_in,
             COALESCE(AVG(COALESCE(llm_tokens_out, 0)) FILTER (WHERE status = 'ready'), 0) AS avg_tokens_out
         FROM claims;
@@ -496,7 +524,8 @@ app.MapGet("/api/metrics/turnaround", async (
         SELECT kv.key, AVG((kv.value)::numeric)
         FROM claims c,
              LATERAL jsonb_each_text(c.stage_timings_ms) AS kv(key, value)
-        WHERE c.stage_timings_ms IS NOT NULL
+        WHERE c.status = 'ready'
+          AND c.stage_timings_ms IS NOT NULL
           AND jsonb_typeof(c.stage_timings_ms) = 'object'
           AND kv.value ~ '^-?[0-9]+(\.[0-9]+)?$'
         GROUP BY kv.key
@@ -1480,15 +1509,27 @@ app.MapPost("/api/claims", async (
         externalClaimId = $"WB-{DateTimeOffset.UtcNow:yyyyMMddHHmmss}-{Guid.NewGuid().ToString("N")[..6].ToUpperInvariant()}";
 
     var maxBytes = storageOptions.MaxUploadMb * 1024L * 1024L;
+    var validatedFiles = new List<(IFormFile File, byte[] Bytes, string DetectedMime)>(form.Files.Count);
     foreach (var file in form.Files)
     {
         if (file.Length <= 0 || file.Length > maxBytes)
             return Results.BadRequest(new { error = $"File '{file.FileName}' must be between 1 byte and {storageOptions.MaxUploadMb} MB." });
+
+        using var ms = new MemoryStream((int)file.Length);
+        await file.CopyToAsync(ms, ct);
+        var bytes = ms.ToArray();
+
+        var validation = DocumentValidator.ValidateBytes(bytes, file.FileName, maxBytes);
+        if (!validation.IsValid)
+            return Results.BadRequest(new { error = validation.ErrorMessage ?? $"File '{file.FileName}' is corrupted or unsupported." });
+
+        validatedFiles.Add((file, bytes, validation.DetectedMimeType!));
     }
 
     var claimId = Guid.NewGuid();
     var basePath = Path.GetFullPath(storageOptions.LocalStoragePath);
-    Directory.CreateDirectory(Path.Combine(basePath, claimId.ToString()));
+    var claimDir = Path.Combine(basePath, claimId.ToString());
+    Directory.CreateDirectory(claimDir);
 
     var subClaim = user.FindFirst(JwtRegisteredClaimNames.Sub)?.Value;
     Guid? userId = Guid.TryParse(subClaim, out var parsedUid) ? parsedUid : null;
@@ -1496,86 +1537,86 @@ app.MapPost("/api/claims", async (
         ?? user.FindFirst(JwtRegisteredClaimNames.Name)?.Value
         ?? "officer";
 
-    await using var conn = await ds.OpenConnectionAsync(ct);
-    await using var tx = await conn.BeginTransactionAsync(ct);
-
-    await using (var cmd = new NpgsqlCommand("""
-        INSERT INTO claims (
-            id, external_claim_id, source, policy_number, network_hospital, claim_type,
-            status, stage, rule_version, next_attempt_at
-        )
-        VALUES (
-            @id, @extId, 'workbench', @policy, @network, @claimType,
-            'queued', 'queued', @ruleVersion, now()
-        );
-        """, conn, tx))
+    try
     {
-        cmd.Parameters.AddWithValue("id", claimId);
-        cmd.Parameters.AddWithValue("extId", externalClaimId);
-        cmd.Parameters.AddWithValue("policy", policyNumber);
-        cmd.Parameters.AddWithValue("network", networkHospital);
-        cmd.Parameters.AddWithValue("claimType", claimType);
-        cmd.Parameters.AddWithValue("ruleVersion", activeRuleVersion);
-        await cmd.ExecuteNonQueryAsync(ct);
-    }
+        await using var conn = await ds.OpenConnectionAsync(ct);
+        await using var tx = await conn.BeginTransactionAsync(ct);
 
-    foreach (var file in form.Files)
-    {
-        var docId = Guid.NewGuid();
-        var safeName = Path.GetFileName(file.FileName).Replace(' ', '_');
-        var storageKey = Path.Combine(claimId.ToString(), $"{docId}_{safeName}");
-        var fullPath = Path.Combine(basePath, storageKey);
-
-        string sha256;
-        await using (var fs = new FileStream(fullPath, FileMode.Create, FileAccess.Write, FileShare.None, 65536, useAsync: true))
-        await using (var input = file.OpenReadStream())
-        {
-            await input.CopyToAsync(fs, ct);
-        }
-
-        await using (var fs = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, useAsync: true))
-        {
-            var hash = await System.Security.Cryptography.SHA256.HashDataAsync(fs, ct);
-            sha256 = Convert.ToHexStringLower(hash);
-        }
-
-        var mime = string.IsNullOrWhiteSpace(file.ContentType) ? "application/octet-stream" : file.ContentType;
-        await using var docCmd = new NpgsqlCommand("""
-            INSERT INTO claim_documents (
-                id, claim_id, submission_version, original_filename, mime_type,
-                file_size_bytes, file_sha256, storage_key, processing_status
+        await using (var cmd = new NpgsqlCommand("""
+            INSERT INTO claims (
+                id, external_claim_id, source, policy_number, network_hospital, claim_type,
+                status, stage, rule_version, next_attempt_at
             )
-            VALUES (@docId, @claimId, 1, @filename, @mime, @size, @sha, @storageKey, 'pending');
-            """, conn, tx);
-        docCmd.Parameters.AddWithValue("docId", docId);
-        docCmd.Parameters.AddWithValue("claimId", claimId);
-        docCmd.Parameters.AddWithValue("filename", file.FileName);
-        docCmd.Parameters.AddWithValue("mime", mime);
-        docCmd.Parameters.AddWithValue("size", file.Length);
-        docCmd.Parameters.AddWithValue("sha", sha256);
-        docCmd.Parameters.AddWithValue("storageKey", storageKey);
-        await docCmd.ExecuteNonQueryAsync(ct);
-    }
-
-    await using (var auditCmd = new NpgsqlCommand("""
-        INSERT INTO audit_events (claim_id, actor_type, actor_user_id, actor_label, event_type, payload_json)
-        VALUES (@id, 'user', @userId, @actorLabel, 'workbench_claim_uploaded', @payload::jsonb);
-        """, conn, tx))
-    {
-        auditCmd.Parameters.AddWithValue("id", claimId);
-        auditCmd.Parameters.AddWithValue("userId", (object?)userId ?? DBNull.Value);
-        auditCmd.Parameters.AddWithValue("actorLabel", actorLabel);
-        auditCmd.Parameters.AddWithValue("payload", System.Text.Json.JsonSerializer.Serialize(new
+            VALUES (
+                @id, @extId, 'workbench', @policy, @network, @claimType,
+                'queued', 'queued', @ruleVersion, now()
+            );
+            """, conn, tx))
         {
-            external_claim_id = externalClaimId,
-            policy_number = policyNumber,
-            file_count = form.Files.Count
-        }));
-        await auditCmd.ExecuteNonQueryAsync(ct);
-    }
+            cmd.Parameters.AddWithValue("id", claimId);
+            cmd.Parameters.AddWithValue("extId", externalClaimId);
+            cmd.Parameters.AddWithValue("policy", policyNumber);
+            cmd.Parameters.AddWithValue("network", networkHospital);
+            cmd.Parameters.AddWithValue("claimType", claimType);
+            cmd.Parameters.AddWithValue("ruleVersion", activeRuleVersion);
+            await cmd.ExecuteNonQueryAsync(ct);
+        }
 
-    await tx.CommitAsync(ct);
-    return Results.Accepted($"/api/claims/{claimId}", new { id = claimId, external_claim_id = externalClaimId, status = "queued" });
+        foreach (var (file, bytes, detectedMime) in validatedFiles)
+        {
+            var docId = Guid.NewGuid();
+            var safeName = Path.GetFileName(file.FileName).Replace(' ', '_');
+            var storageKey = Path.Combine(claimId.ToString(), $"{docId}_{safeName}");
+            var fullPath = Path.Combine(basePath, storageKey);
+
+            await File.WriteAllBytesAsync(fullPath, bytes, ct);
+            var sha256 = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(bytes));
+
+            await using var docCmd = new NpgsqlCommand("""
+                INSERT INTO claim_documents (
+                    id, claim_id, submission_version, original_filename, mime_type,
+                    file_size_bytes, file_sha256, storage_key, processing_status
+                )
+                VALUES (@docId, @claimId, 1, @filename, @mime, @size, @sha, @storageKey, 'pending');
+                """, conn, tx);
+            docCmd.Parameters.AddWithValue("docId", docId);
+            docCmd.Parameters.AddWithValue("claimId", claimId);
+            docCmd.Parameters.AddWithValue("filename", file.FileName);
+            docCmd.Parameters.AddWithValue("mime", detectedMime);
+            docCmd.Parameters.AddWithValue("size", (long)bytes.Length);
+            docCmd.Parameters.AddWithValue("sha", sha256);
+            docCmd.Parameters.AddWithValue("storageKey", storageKey);
+            await docCmd.ExecuteNonQueryAsync(ct);
+        }
+
+        await using (var auditCmd = new NpgsqlCommand("""
+            INSERT INTO audit_events (claim_id, actor_type, actor_user_id, actor_label, event_type, payload_json)
+            VALUES (@id, 'user', @userId, @actorLabel, 'workbench_claim_uploaded', @payload::jsonb);
+            """, conn, tx))
+        {
+            auditCmd.Parameters.AddWithValue("id", claimId);
+            auditCmd.Parameters.AddWithValue("userId", (object?)userId ?? DBNull.Value);
+            auditCmd.Parameters.AddWithValue("actorLabel", actorLabel);
+            auditCmd.Parameters.AddWithValue("payload", System.Text.Json.JsonSerializer.Serialize(new
+            {
+                external_claim_id = externalClaimId,
+                policy_number = policyNumber,
+                file_count = validatedFiles.Count
+            }));
+            await auditCmd.ExecuteNonQueryAsync(ct);
+        }
+
+        await tx.CommitAsync(ct);
+        return Results.Accepted($"/api/claims/{claimId}", new { id = claimId, external_claim_id = externalClaimId, status = "queued" });
+    }
+    catch
+    {
+        if (Directory.Exists(claimDir))
+        {
+            try { Directory.Delete(claimDir, recursive: true); } catch { /* ignore cleanup failure */ }
+        }
+        throw;
+    }
 })
 .RequireAuthorization("OfficerOrAdmin");
 

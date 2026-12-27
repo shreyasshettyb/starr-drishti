@@ -4,7 +4,15 @@ using System.Security.Cryptography;
 using Microsoft.Extensions.Logging;
 using Npgsql;
 
+using StarrDrishti.Domain.Validation;
+
 namespace StarrDrishti.Infrastructure.Storage;
+
+/// <summary>
+/// Thrown when a document fails size, signature, or structural integrity validation.
+/// Treated as a permanent (non-retryable) failure so corrupted files are never sent to Gemini.
+/// </summary>
+public sealed class InvalidDocumentException(string message) : Exception(message);
 
 public sealed class LocalDocumentStorageOptions
 {
@@ -89,8 +97,10 @@ public sealed class LocalDocumentStorage : IDisposable
                     throw new FileNotFoundException($"Local eval document not found: {localPath}", localPath);
 
                 var info = new FileInfo(localPath);
+                if (info.Length <= 0)
+                    throw new InvalidDocumentException($"Local document '{originalFilename}' is empty (0 bytes).");
                 if (info.Length > _maxBytes)
-                    throw new InvalidOperationException($"File exceeds MAX_UPLOAD_MB ({_options.MaxUploadMb} MB).");
+                    throw new InvalidDocumentException($"File exceeds MAX_UPLOAD_MB ({_options.MaxUploadMb} MB).");
 
                 await using var input = File.OpenRead(localPath);
                 (sha256Hex, totalBytes) = await CopyWithHashAndLimitAsync(input, fullPath, ct);
@@ -115,6 +125,21 @@ public sealed class LocalDocumentStorage : IDisposable
             {
                 throw new InvalidOperationException($"Unsupported URL scheme '{uri.Scheme}' for document download.");
             }
+
+            if (totalBytes <= 0)
+            {
+                TryDeleteFile(fullPath);
+                throw new InvalidDocumentException($"Document '{originalFilename}' is empty (0 bytes).");
+            }
+
+            var validation = DocumentValidator.ValidateFile(fullPath, originalFilename, _maxBytes);
+            if (!validation.IsValid)
+            {
+                TryDeleteFile(fullPath);
+                throw new InvalidDocumentException(validation.ErrorMessage ?? $"Document '{originalFilename}' is corrupted or unsupported.");
+            }
+
+            mimeType = validation.DetectedMimeType ?? mimeType;
 
             await UpdateDocumentPersistedAsync(documentId, relativeKey, totalBytes, sha256Hex, mimeType, ct);
 
@@ -308,11 +333,16 @@ public sealed class LocalDocumentStorage : IDisposable
         }
         catch
         {
-            if (File.Exists(tempPath))
-            {
-                try { File.Delete(tempPath); } catch { /* ignore cleanup failure */ }
-            }
+            TryDeleteFile(tempPath);
             throw;
+        }
+    }
+
+    private static void TryDeleteFile(string path)
+    {
+        if (File.Exists(path))
+        {
+            try { File.Delete(path); } catch { /* ignore cleanup failure */ }
         }
     }
 

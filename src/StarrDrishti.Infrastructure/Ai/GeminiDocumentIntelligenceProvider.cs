@@ -295,7 +295,13 @@ public sealed class GeminiDocumentIntelligenceProvider : IDocumentIntelligencePr
 
         foreach (var doc in documents)
         {
+            if (string.IsNullOrWhiteSpace(doc.StoragePath) || !File.Exists(doc.StoragePath))
+                throw new InvalidOperationException($"Document '{doc.OriginalFilename}' is missing on disk; aborting Gemini call.");
+
             var bytes = await File.ReadAllBytesAsync(doc.StoragePath, ct);
+            if (bytes.Length == 0)
+                throw new InvalidOperationException($"Document '{doc.OriginalFilename}' is empty (0 bytes); aborting Gemini call.");
+
             parts.Add(new { text = $"=== DOCUMENT: {doc.OriginalFilename} (mime: {doc.MimeType}) ===" });
             parts.Add(new
             {

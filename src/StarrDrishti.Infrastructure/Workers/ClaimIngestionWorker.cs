@@ -7,6 +7,7 @@ using Npgsql;
 using StarrDrishti.Application.Interfaces;
 using StarrDrishti.Domain.Adjudication;
 using StarrDrishti.Domain.Fraud;
+using StarrDrishti.Domain.Validation;
 using StarrDrishti.Infrastructure.Ai;
 using StarrDrishti.Infrastructure.Storage;
 
@@ -107,6 +108,10 @@ public sealed class ClaimIngestionWorker : BackgroundService
             {
                 await RequeueForRateLimitAsync(lease, ex, CancellationToken.None);
             }
+            catch (InvalidDocumentException ex) when (lease is not null)
+            {
+                await MarkPermanentlyFailedAsync(lease, ex, CancellationToken.None);
+            }
             catch (Exception ex)
             {
                 if (lease is not null)
@@ -187,6 +192,20 @@ public sealed class ClaimIngestionWorker : BackgroundService
         timings["downloading"] = sw.ElapsedMilliseconds;
         _logger.LogInformation("Claim {ClaimId} stage [downloading] finished in {ElapsedMs} ms ({DocCount} docs).",
             lease.ClaimId, timings["downloading"], documents.Count);
+
+        // 1b. pre-flight integrity validation (never send empty/corrupted files to Gemini)
+        if (documents.Count == 0)
+            throw new InvalidDocumentException($"Claim {lease.ClaimId} has no documents to process.");
+
+        foreach (var doc in documents)
+        {
+            var validation = DocumentValidator.ValidateFile(doc.StoragePath, doc.OriginalFilename, maxBytes: 0);
+            if (!validation.IsValid)
+            {
+                await MarkDocumentValidationFailedAsync(doc.DocumentId, validation.ErrorMessage ?? "Invalid or corrupted document.", ct);
+                throw new InvalidDocumentException(validation.ErrorMessage ?? $"Document '{doc.OriginalFilename}' is corrupted or unsupported.");
+            }
+        }
 
         // 2. fetching_policy
         _logger.LogInformation("Claim {ClaimId} stage [fetching_policy] started (policy={PolicyNumber}).",
@@ -366,8 +385,8 @@ public sealed class ClaimIngestionWorker : BackgroundService
             updateClaim.Parameters.AddWithValue(lease.ClaimId);
             updateClaim.Parameters.AddWithValue(lease.LeaseToken);
             updateClaim.Parameters.AddWithValue(extractedJson);
-            updateClaim.Parameters.AddWithValue(extraction.TokensIn);
-            updateClaim.Parameters.AddWithValue(extraction.TokensOut);
+            updateClaim.Parameters.AddWithValue(extraction.CacheHit ? 0 : extraction.TokensIn);
+            updateClaim.Parameters.AddWithValue(extraction.CacheHit ? 0 : extraction.TokensOut);
             var rows = await updateClaim.ExecuteNonQueryAsync(ct);
             if (rows == 0)
                 throw new InvalidOperationException($"Lost lease for claim {lease.ClaimId} while persisting extraction.");
@@ -522,6 +541,43 @@ public sealed class ClaimIngestionWorker : BackgroundService
         cmd.Parameters.AddWithValue(lease.ClaimId);
         cmd.Parameters.AddWithValue(lease.LeaseToken);
         cmd.Parameters.AddWithValue($"{delaySeconds} seconds");
+        cmd.Parameters.AddWithValue(ex.Message);
+        await cmd.ExecuteNonQueryAsync(ct);
+    }
+
+    private async Task MarkDocumentValidationFailedAsync(Guid documentId, string errorMessage, CancellationToken ct)
+    {
+        await using var cmd = _dataSource.CreateCommand("""
+            UPDATE claim_documents
+            SET processing_status = 'failed',
+                error_message = $2,
+                completed_at = now()
+            WHERE id = $1
+            """);
+        cmd.Parameters.AddWithValue(documentId);
+        cmd.Parameters.AddWithValue(errorMessage);
+        await cmd.ExecuteNonQueryAsync(ct);
+    }
+
+    private async Task MarkPermanentlyFailedAsync(ClaimLease lease, Exception ex, CancellationToken ct)
+    {
+        _logger.LogWarning(ex, "Claim {ClaimId} permanently failed validation (skipping retries and Gemini call).", lease.ClaimId);
+
+        await using var cmd = _dataSource.CreateCommand("""
+            UPDATE claims
+            SET status = 'failed',
+                stage = 'failed',
+                locked_by = NULL,
+                locked_until = NULL,
+                lease_token = NULL,
+                last_error_category = $3,
+                error_message = $4,
+                failed_at = now()
+            WHERE id = $1 AND lease_token = $2
+            """);
+        cmd.Parameters.AddWithValue(lease.ClaimId);
+        cmd.Parameters.AddWithValue(lease.LeaseToken);
+        cmd.Parameters.AddWithValue(ex.GetType().Name);
         cmd.Parameters.AddWithValue(ex.Message);
         await cmd.ExecuteNonQueryAsync(ct);
     }
