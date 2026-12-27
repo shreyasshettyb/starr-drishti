@@ -19,8 +19,8 @@ curl http://localhost:8080/api/health
 
 - **Officer Workbench UI**: `http://localhost:8080`
 - **Demo Credentials** (when `ENABLE_DEMO_SEED=true`, passwords set in `.env`):
-  - Officer: `officer@starrhealth.in` (`DEMO_OFFICER_PASSWORD`)
-  - Supervisor: `supervisor@starrhealth.in` (`DEMO_SUPERVISOR_PASSWORD`)
+  - Officer: `officer@starrhealth.in` (`0zKmpffRSw4a7`)
+  - Supervisor: `supervisor@starrhealth.in` (`3KAa4XH2c9DRS`)
 
 ### Backup & Restore (`pg_dump` / `psql`)
 

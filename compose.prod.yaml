@@ -1,0 +1,58 @@
+# Production override for OCI x86_64 deployment.
+# Usage:
+#    STARR_IMAGE=ghcr.io/<user>/starr-drishti:v2-m7 docker compose -f compose.yaml -f compose.prod.yaml up -d --wait
+#
+# Note: Host-level Caddy (installed on Ubuntu) handles TLS on 80/443 and reverse-proxies
+# to 127.0.0.1:8080. The containerized `caddy` service is parked behind a profile so it
+# does not collide with host ports 80/443.
+
+services:
+  postgres:
+    restart: unless-stopped
+    volumes:
+      - /srv/starr-data/postgres:/var/lib/postgresql/data
+      - ./db/init:/docker-entrypoint-initdb.d:ro
+    # --- Low-memory block for Always Free Micro (1 GB RAM) ---
+    # Uncomment the lines below before starting on VM.Standard.E2.1.Micro:
+    # command:
+    #   - postgres
+    #   - -c
+    #   - shared_buffers=128MB
+    #   - -c
+    #   - work_mem=4MB
+    #   - -c
+    #   - maintenance_work_mem=32MB
+    #   - -c
+    #   - max_connections=40
+
+  migrate:
+    image: ${STARR_IMAGE:-starr-drishti:local}
+
+  api:
+    image: ${STARR_IMAGE:-starr-drishti:local}
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - /srv/starr-data/claim_storage:/data/files
+      - starr_dpkeys:/home/app/.aspnet/DataProtection-Keys
+      - ./evals/expected:/app/evals/expected:ro
+    # --- Low-memory single-process mode for Always Free Micro (1 GB RAM) ---
+    # Uncomment RUN_MODE below and park the separate `worker` service behind the
+    # `split-worker` profile so API + background worker share one .NET process:
+    # environment:
+    #   RUN_MODE: "all"
+
+  worker:
+    image: ${STARR_IMAGE:-starr-drishti:local}
+    restart: unless-stopped
+    stop_grace_period: 50s
+    volumes:
+      - /srv/starr-data/claim_storage:/data/files
+    # Uncomment to disable the standalone worker when api runs with RUN_MODE=all:
+    # profiles:
+    #   - split-worker
+
+  caddy:
+    profiles:
+      - caddy-container

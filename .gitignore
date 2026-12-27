@@ -10,3 +10,4 @@ evals/raw/
 .local_files/
 evals/reports/
 src/StarrDrishti.Api/appsettings.Development.json
+docs/OCI_DEPLOY.md
