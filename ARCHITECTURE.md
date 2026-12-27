@@ -102,4 +102,31 @@ Deploying policy rule changes into a live claims engine carries three primary ri
 | LLM hallucination on adjudication math | Low / Critical | LLM performs perception only; all arithmetic runs inside dependency-free C# `DeterministicAdjudicationEngine` using exact `decimal` math with verbatim policy clause traces. |
 | Legacy SOAP 1.1 timeouts or flakiness | High / Medium | Async transactional outbox (`soap_sync_records`) with idempotency keys (`{claim_id}:v{n}`), exponential backoff retries, circuit breaker, and on-demand `GetClaimStatus` reconciliation. |
 | Officer rubber-stamping AI decisions | Medium / High | Mandatory override reason on changes, visible fraud evidence panel, clickable `[doc · p.N]` citations on every extracted field and line item, and supervisor audit sampling of `audit_events`. |
-| DPDP / IRDAI data residency compliance | Medium / Critical | On-prem/India-region PostgreSQL and file storage, PII vault tokenization, and `IDocumentIntelligenceProvider` DI seam to swap Gemini for an in-country VLM before real PHI ingestion. |
+| DPDP / IRDAI data residency compliance | Medium / Critical | On-prem/India-region PostgreSQL and file storage, PII vault roadmap, and `IDocumentIntelligenceProvider` DI seam to swap Gemini Developer API for Vertex AI (India region) or an on-prem VLM before real PHI ingestion. |
+
+---
+
+## 7. LLM Boundary, Design Decisions & Compromises
+
+### What Is Sent to the LLM vs. Kept Out
+- **Sent to Gemini (Perception & Explanation only):**
+  - **Document extraction (`GeminiDocumentIntelligenceProvider`)**: Labeled PDF/image claim packets (`≤ 15 MB` per call, split into 2 chunks above 15 MB) to classify pages, transcribe Hindi/handwritten text (`raw_script_text` + `english_text`), and emit structured line items with source page numbers.
+  - **Officer Copilot chat (`ClaimChatService`)**: Scoped text context for one claim's active submission (extracted fields, page text, deterministic line-item traces, and version-routed `rules/policy-clauses.json`) to answer officer questions with clickable citations.
+- **Kept Strictly Out of the LLM (Deterministic C# / SQL):**
+  - Admission-date rule routing (`v1` vs. `v2` at the `2027-01-01` cut-off).
+  - Day-care classification and Clause 4.2 room-rent waiver.
+  - All settlement arithmetic: Clause 5.1 non-payables, Clause 4.1/4.2 room-rent cap & proportionate deduction, Clause 4.3 cataract sub-limit, Clause 6.1 / M7 non-network co-pay (30% cap), and waiting periods.
+  - All 4 fraud signals (`duplicate_bill`, `impossible_dates`, `total_mismatch`, `name_age_mismatch`) and `query` precedence.
+  - Officer overrides, immutable `audit_events`, and SOAP 1.1 outbox synchronization.
+
+### Key Compromises & Trade-offs
+- **Data Residency & Healthcare Privacy (Main Compromise):** This prototype uses the **Gemini Developer API** on synthetic competition claim files only. For **Indian data residency (DPDP/IRDAI)** and **HIPAA-grade healthcare privacy rules** in production, we would either deploy on **Google Vertex AI in Indian datacenters** (e.g., `asia-south1` / Mumbai with BAA/enterprise data-residency controls) or run a **locally hosted / on-premises Gen AI vision model** for OCR and extraction. All extraction already sits behind the `IDocumentIntelligenceProvider` DI seam so the swap requires zero changes to adjudication, fraud, or UI code.
+- **Deferred PII Tokenization Vault:** `PII_VAULT_ENABLED` is reserved for production PHI deployments. Because multimodal OCR requires raw PDF/image bytes, identifiers cannot be stripped pre-OCR without a local redaction stage; pairing a local VLM or India-region Vertex AI with token vaulting for text-only reasoning closes this gap in production.
+- **Static `network_hospitals` List in `v2`:** When `network` is omitted (`null`), fallback lookup checks the 5-hospital list in `rules/starr-rules-v2.json`. Unknown hospitals safely route to `query` for officer confirmation; production should query Starr's live empanelment master.
+- **Header vs. Line-Item Rounding:** Cataract sub-limit and co-pay scale unrounded line values before rounding the claim total and each line independently, so line sums can differ by ±₹1–₹N from the header on scaled claims (kept as-is to match expected eval baselines).
+
+### Core Design Decisions
+- **Date-Routed Concurrent Rulesets (`v1` + `v2`):** Both JSON rulesets run side by side in the same binary (`ResolveForAdmissionDate`), preventing any break to pre-`2027-01-01` or queued claims during M7 rollout.
+- **PostgreSQL Queue (`FOR UPDATE SKIP LOCKED`) + Graceful Drain:** Avoids adding Redis/RabbitMQ for on-prem simplicity while guaranteeing atomic leasing and a 40s in-flight drain without penalizing `attempt_count`.
+- **SHA-256 `llm_cache`:** Eliminates redundant Gemini calls on identical claim packets, lowering cost and stabilizing eval reproducibility.
+- **Transactional SOAP Outbox:** Decouples slow/flaky legacy SOAP 1.1 calls (2–6s latency, expiring sessions) from HTTP intake and officer decisions via idempotency keys and exponential backoff.
